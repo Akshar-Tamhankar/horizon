@@ -8,6 +8,7 @@
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   $packUrl = 'https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.0.0/Project-Anarchy.mrpack'
   $packSha = '4bccfde2a7c50db2b4021c23634c29c2bf23d42ca9f7c86c56331ee5e793279f'
+  $raw = 'https://raw.githubusercontent.com/Akshar-Tamhankar/horizon/main/project-anarchy'
   $launcher = Join-Path $env:LOCALAPPDATA 'Programs\Horizon Launcher\horizon-launcher.exe'
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('anarchy-' + [guid]::NewGuid())
   New-Item -ItemType Directory $tmp | Out-Null
@@ -52,6 +53,21 @@
       Run $launcher "instance import `"$pack`"" | Out-Null
     }
     Run $launcher 'instance select project-anarchy' | Out-Null
+
+    # Horizon runs update.ps1 before each start of this profile, so changes to the pack arrive on Play.
+    try {
+      # Assigned first: in Windows PowerShell, ConvertFrom-Json passes a list on as one object.
+      $instances = Run $launcher 'instance --json list' | ConvertFrom-Json
+      $dir = ($instances | Where-Object { $_.id -eq 'project-anarchy' }).home
+      $own = Join-Path $dir '.anarchy'
+      New-Item -ItemType Directory -Force $own | Out-Null
+      $update = Join-Path $own 'update.ps1'
+      Invoke-WebRequest -UseBasicParsing "$raw/update.ps1" -OutFile $update
+      Run $launcher 'instance launch project-anarchy --pre-launch "powershell -NoProfile -ExecutionPolicy Bypass -File \"%INST_DIR%\.anarchy\update.ps1\" -Game \"%INST_DIR%\" & exit /b 0"' | Out-Null
+      Write-Host (Run 'powershell.exe' "-NoProfile -ExecutionPolicy Bypass -File `"$update`" -Game `"$dir`"")
+    } catch {
+      Write-Host 'Automatic pack updates could not be turned on. The pack still works; run this again later to retry.' -ForegroundColor Yellow
+    }
 
     Write-Host "`n3/3 Done. In Horizon: sign in with Microsoft, press Play, then Multiplayer > Project Anarchy."
     Start-Process $launcher

@@ -43,8 +43,18 @@ Server address, if you ever need it: `woody-ebay.tun.ply.gg`
 
 **Slow computer?** Turn the shader off in **Options > Video Settings**, then lower the render distance.
 
-**Updates:** the launcher keeps itself and Horizon up to date. The mods stay at the versions listed in
-[CREDITS.md](CREDITS.md) until there is a new pack.
+**Updates:** Horizon keeps itself up to date, and the setup turns on the same for the pack: each time you press
+**Play**, new mods and versions are added first. Your settings and any mods you add yourself stay as they are. Set up
+before December 30, or by dragging the file in? Run the line from step 1 once to turn this on. It keeps your profile.
+What's in the pack now: [CREDITS.md](CREDITS.md).
+
+<details><summary>What the updater can and can't do</summary>
+
+[update.sh](update.sh) (Mac, Linux) and [update.ps1](update.ps1) (Windows) read [pack/pack.txt](pack/pack.txt) and
+download only what changed. They can write sandboxed mods, shaders and resource packs, and nothing else. Each file is
+checked against its SHA-256. If a check or a download fails, nothing changes and the game starts as usual. To turn it
+off, clear the pre-launch command in the profile's launch options.
+</details>
 
 Horizon is made by the [Horizon contributors](https://github.com/horizon-rust/horizon). This pack isn't affiliated with
 them, Mojang or Microsoft.

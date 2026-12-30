@@ -7,6 +7,7 @@ set -euo pipefail
 
 PACK_URL=${ANARCHY_PACK_URL:-https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.0.0/Project-Anarchy.mrpack}
 PACK_SHA=4bccfde2a7c50db2b4021c23634c29c2bf23d42ca9f7c86c56331ee5e793279f
+RAW=${ANARCHY_RAW_URL:-https://raw.githubusercontent.com/Akshar-Tamhankar/horizon/main/project-anarchy}
 RELEASES='https://api.github.com/repos/horizon-rust/horizon/releases?per_page=100'
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -14,7 +15,7 @@ die() { printf '\nSetup stopped: %s\nInstall by hand instead: https://github.com
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 main() {
-  local file app launcher tmp urls url sums want have
+  local file app launcher tmp urls url sums want have dir
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) file=horizon-launcher-macos-arm64.zip ;;
     Darwin-x86_64) file=horizon-launcher-macos-x64.zip ;;
@@ -58,6 +59,17 @@ main() {
     "$launcher" instance import "$tmp/Project-Anarchy.mrpack" >"$tmp/import.log" 2>&1 || { cat "$tmp/import.log" >&2; die "Horizon couldn't import the pack"; }
   fi
   "$launcher" instance select project-anarchy >/dev/null || die "couldn't select the profile"
+
+  # Horizon runs update.sh before each start of this profile, so changes to the pack arrive on Play.
+  have=$("$launcher" instance list 2>/dev/null) || have=
+  dir=$(awk 'found { sub(/^ +/, ""); print; exit } /\(project-anarchy\)/ { found = 1 }' <<<"$have")
+  if [ -d "$dir" ] && mkdir -p "$dir/.anarchy" && curl -fsSL -o "$tmp/update.sh" "$RAW/update.sh" && bash -n "$tmp/update.sh" &&
+    mv -f "$tmp/update.sh" "$dir/.anarchy/update.sh" &&
+    "$launcher" instance launch project-anarchy --pre-launch '/bin/bash "$INST_DIR/.anarchy/update.sh" "$INST_DIR" || true' >/dev/null; then
+    bash "$dir/.anarchy/update.sh" "$dir"
+  else
+    printf 'Automatic pack updates could not be turned on. The pack still works; run this again later to retry.\n' >&2
+  fi
 
   say "3/3 Done. In Horizon: sign in with Microsoft, press Play, then Multiplayer > Project Anarchy."
   [ -n "${ANARCHY_NO_OPEN:-}" ] && return 0
