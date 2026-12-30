@@ -14,7 +14,7 @@ die() { printf '\nSetup stopped: %s\nInstall by hand instead: https://github.com
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 main() {
-  local file app launcher tmp urls url sums want
+  local file app launcher tmp urls url sums want have
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) file=horizon-launcher-macos-arm64.zip ;;
     Darwin-x86_64) file=horizon-launcher-macos-x64.zip ;;
@@ -47,7 +47,9 @@ main() {
     [ -x "$launcher" ] || die "the launcher isn't where it should be"
   fi
 
-  if "$launcher" instance list 2>/dev/null | grep -q '(project-anarchy)'; then
+  # Read the whole list first: piped into grep -q, the launcher dies on the closed pipe and the check fails.
+  have=$("$launcher" instance list 2>/dev/null) || have=
+  if [[ "$have" == *'(project-anarchy)'* ]]; then
     say "2/3 The Project Anarchy profile is already there"
   else
     say "2/3 Adding the Project Anarchy profile"
