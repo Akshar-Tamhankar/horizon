@@ -1,5 +1,6 @@
 //! 1.21.2's packets in 1.21.1's layout for a 1.21.1 client (and 1.21): the mirror of `translate`'s `mod v1_21_1`
-//! (1.21.1 to 1.21.2). Clientbound only, for now: the serverbound packets 1.21.2 changed are not written yet.
+//! (1.21.1 to 1.21.2). Serverbound: movement, player_input and client_information; the other serverbound
+//! packets 1.21.2 changed are not written yet.
 //!
 //! Done here, packet by packet:
 //! - The window id of container_close, container_set_content, container_set_data and mount_screen_open is a
@@ -21,23 +22,94 @@
 //! - recipe_book_add, recipe_book_remove, recipe_book_settings, update_recipes, place_ghost_recipe, and the
 //!   1.21.1 `recipe` packet which 1.21.2 dropped: the recipe book was reworked. 1.21.2 sends recipe displays, not
 //!   the ids 1.21.1 knows. Needs a drop (`Out::Dropped`-style) answer and the recipe data.
-//! - set_cursor_item and set_player_inventory (1.21.2): no 1.21.1 packet, so the id tables drop them. The client's
-//!   cursor and inventory slots are not updated for it until they are sent as container_set_slot.
+//! - cooldown: 1.21.1 reads the cooldown's item as a registry id (`ByteBufCodecs.registry(Registries.ITEM)`), 1.21.2
+//!   an identifier: [`cooldown`] writes the group as the client's item id, and drops one that is no item.
+//! - set_cursor_item and set_player_inventory (1.21.2): no 1.21.1 packet; [`slot_sync`] sends them as 1.21.1's
+//!   container_set_slot, window -1 (the carried stack) and window -2 (a slot of the player's own inventory).
 //! - entity_position_sync (1.21.2's position sync): no 1.21.1 packet; 1.21.1's teleport_entity is its equal, but the
 //!   id tables drop it and client_session's id mapping would have to point it at teleport_entity.
 //! - Entity data: the serializer list of 1.21.1 is 1.21.4's (checked on the wiki's 1.21.4 metadata page: the same
 //!   31 types), so the ids table's runs are the only change (see adapter.rs V1_21_1).
 use crate::{
     Error, Result, State,
-    buf::{Codec, Opt, Reader, Vec3d, Writer},
+    buf::{Codec, Reader, Vec3d, Writer},
     entity_data::Particle,
     ids as packet_ids,
     packets::{login::Property, play},
 };
 
-/// The strength 1.21.1 is sent for an explosion. 1.21.2's explode has no radius: this is 1.21.8's guess too
-/// (translate's `EXPLODE_RADIUS`), and only chooses the blast's particles and sound volume on a 1.21.1 client.
-// TODO(step1_21_1): the radius is unknown here; 3.0 is a guess.
+/// The pinned (26.4) entity type ids of the two woods 1.21.1's `Boat.Type` lacks, which `pinned_ids::entity_type`
+/// (generated for the older registries) does not name.
+const PALE_OAK_BOAT: i32 = 97;
+const PALE_OAK_CHEST_BOAT: i32 = 98;
+const POPLAR_BOAT: i32 = 108;
+const POPLAR_CHEST_BOAT: i32 = 109;
+
+/// A pinned boat or raft of any wood as 1.21.1 shows it: the plain `boat` (oak) or `chest_boat` type in the
+/// pinned ids, and the wood as `Boat.Type`'s ordinal, which 1.21.1 keeps in entity data (index 11) until 1.21.2
+/// split the entity type per wood (`translate::v1_21_1::boats` is the mirror). Pale oak and poplar, which no
+/// 1.21.1 `Boat.Type` has, are shown as birch.
+pub(super) fn boat(kind: i32) -> Option<(i32, i32)> {
+    use crate::adapter::translate::v1_21_1::boats::{CHEST_TYPES, TYPES};
+    let kind = match kind {
+        PALE_OAK_BOAT | POPLAR_BOAT => TYPES[2],
+        PALE_OAK_CHEST_BOAT | POPLAR_CHEST_BOAT => CHEST_TYPES[2],
+        _ => kind,
+    };
+    let ordinal = |types: [i32; 9]| types.iter().position(|&k| k == kind);
+    if let Some(i) = ordinal(TYPES) {
+        return Some((TYPES[0], i as i32));
+    }
+    ordinal(CHEST_TYPES).map(|i| (CHEST_TYPES[0], i as i32))
+}
+
+/// A boat's entity data in 1.21.1's indexes: the wood took index 11, which pushes the paddles and the bubble
+/// time (11 to 13 from 1.21.2) up by one.
+pub(super) fn boat_data(kind: Option<i32>, data: &mut play::SetEntityData) {
+    use crate::adapter::translate::v1_21_1::boats::{CHEST_TYPES, TYPES};
+    if kind == Some(TYPES[0]) || kind == Some(CHEST_TYPES[0]) {
+        for (index, _, _) in &mut data.values {
+            if (11..=13).contains(index) {
+                *index += 1;
+            }
+        }
+    }
+}
+
+/// Entity data in 1.21.1's indexes from 1.21.2's (1.21.4's layout), for an entity of `kind` (a pinned type; `None`
+/// leaves the data alone). 1.21.2 added a field to three families and the rest of each moved up:
+/// - AbstractArrow's `in_ground` boolean at 10 (arrow, spectral arrow, trident): it goes, and the arrow's colour and
+///   the trident's loyalty and foil move back down one.
+/// - AgeableWaterCreature's baby flag at 16 (squid, glow squid, dolphin): it goes, and the dolphin's fields and the
+///   glow squid's dark ticks move back down one.
+/// - The salmon's variant at 17 goes (see `step_1_21_3::entity_data` for the 1.21.2 string).
+///
+/// Boats are [`boat_data`]'s.
+pub(super) fn entity_data(kind: Option<i32>, data: &mut play::SetEntityData) {
+    use crate::adapter::pinned_ids::entity_type as entity;
+    let Some(kind) = kind else { return };
+    // The first index that is new in 1.21.2, and what stays below it.
+    let first_new = match kind {
+        entity::ARROW | entity::SPECTRAL_ARROW | entity::TRIDENT => 10,
+        entity::SQUID | entity::GLOW_SQUID | entity::DOLPHIN => 16,
+        entity::SALMON => 17,
+        _ => return,
+    };
+    let own_fields = kind != entity::SALMON;
+    data.values.retain_mut(|(index, _, _)| {
+        if *index == first_new {
+            false
+        } else {
+            if own_fields && *index > first_new {
+                *index -= 1;
+            }
+            true
+        }
+    });
+}
+
+/// The strength written for an explosion. 1.21.2's explode has no radius; `ClientSession` overwrites this with
+/// 26.3's radius, which the steps in between drop. It only chooses the blast's particles and sound volume.
 const EXPLODE_STRENGTH: f32 = 3.0;
 
 /// The pinned clientbound packet `id` (`payload` in 1.21.2's layout) in 1.21.1's layout; `None` when laid out alike.
@@ -66,8 +138,9 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
         cb::LEVEL_PARTICLES => particles(payload)?,
         cb::TELEPORT_ENTITY => teleport_entity(payload)?,
         cb::PLAYER_POSITION => player_position(payload)?,
-        cb::PLAYER_INFO_UPDATE => player_info(payload)?,
+        cb::PLAYER_INFO_UPDATE => player_info(payload, false)?,
         cb::EXPLODE => explode(payload)?,
+
         _ => return Ok(None),
     }))
 }
@@ -103,7 +176,15 @@ fn set_time(payload: &[u8]) -> Result<Vec<u8>> {
     let time = day_time.saturating_abs();
     let mut w = Writer::new();
     w.i64(game_time);
-    w.i64(if ticking { time } else { -time });
+    // ClientboundSetTimePacket of 1.21.1: a stopped clock at 0 is sent as -1, since -0 would
+    // read as running.
+    w.i64(if ticking {
+        time
+    } else if time == 0 {
+        -1
+    } else {
+        -time
+    });
     Ok(w.data)
 }
 
@@ -143,7 +224,7 @@ fn spawn_info_down(payload: &[u8], login: bool) -> Result<Vec<u8>> {
 }
 
 /// 1.21.2's two booleans (long distance, always visible) as 1.21.1's one: the second goes.
-fn particles(payload: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn particles(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let long_distance = r.bool()?;
     r.bool()?;
@@ -202,12 +283,13 @@ fn player_position(payload: &[u8]) -> Result<Vec<u8>> {
 
 /// 1.21.2's player list entries as 1.21.1's: the list order (0x40, a VarInt after the display name) and the hat
 /// (0x80, a boolean last) go with their bits; 1.21.1 has neither. The other actions are laid out alike.
-fn player_info(payload: &[u8]) -> Result<Vec<u8>> {
+/// `list_order`: whether the client has UPDATE_LIST_ORDER (1.21.2 and 1.21.3 do; only UPDATE_HAT, 1.21.4's, goes).
+pub(super) fn player_info(payload: &[u8], list_order: bool) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let actions = r.u8()?;
     let n = r.count(r.remaining())?;
     let mut w = Writer::new();
-    w.u8(actions & 0x3F);
+    w.u8(actions & if list_order { 0x7F } else { 0x3F });
     w.varint(n as i32);
     for _ in 0..n {
         w.uuid(r.uuid()?);
@@ -246,7 +328,10 @@ fn player_info(payload: &[u8]) -> Result<Vec<u8>> {
             }
         }
         if actions & 0x40 != 0 {
-            r.varint()?;
+            let order = r.varint()?;
+            if list_order {
+                w.varint(order);
+            }
         }
         if actions & 0x80 != 0 {
             r.bool()?;
@@ -261,22 +346,38 @@ fn player_info(payload: &[u8]) -> Result<Vec<u8>> {
 /// the block interaction (0 keep), and two particles: the small and the large one. Both are the one particle here.
 fn explode(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
-    let center = Vec3d::read(&mut r)?;
-    let knockback = <Opt<Vec3d>>::read(&mut r)?;
-    let particle = Particle::read(&mut r)?;
-    let sound = play::SoundHolder::read(&mut r)?;
-    let mut w = Writer::new();
-    Vec3d::write(&center, &mut w);
-    w.f32(EXPLODE_STRENGTH);
-    w.varint(0);
-    for v in knockback.unwrap_or([0.0; 3]) {
-        w.f32(v as f32);
+    // The knockback is three doubles, as it is in every release from 1.21.2 on.
+    let (center, knockback, mut particle, mut sound) = super::read_in_client_ids(|| {
+        let center = Vec3d::read(&mut r)?;
+        let knockback = if r.bool()? {
+            Some([r.f64()?, r.f64()?, r.f64()?])
+        } else {
+            None
+        };
+        Ok((
+            center,
+            knockback,
+            Particle::read(&mut r)?,
+            play::SoundHolder::read(&mut r)?,
+        ))
+    })?;
+    // The particle and sound were read back as pinned ids; the client reads its own. Unmapped
+    // ids keep the pinned ones here: in production `world::explode` drops/silences those first.
+    if let Some(ids) = super::CLIENT_IDS.get() {
+        let _ = super::explode_renumber(ids, &mut particle, &mut sound);
     }
-    w.varint(0);
-    particle.write(&mut w);
-    particle.write(&mut w);
-    play::SoundHolder::write(&sound, &mut w);
-    Ok(w.data)
+    Ok(super::write_in_client_ids(|w| {
+        Vec3d::write(&center, w);
+        w.f32(EXPLODE_STRENGTH);
+        w.varint(0);
+        for v in knockback.unwrap_or([0.0; 3]) {
+            w.f32(v as f32);
+        }
+        w.varint(0);
+        particle.write(w);
+        particle.write(w);
+        play::SoundHolder::write(&sound, w);
+    }))
 }
 
 /// The serverbound packet `id` a 1.21.1 client sent, in 1.21.2's layout (`None`: laid out alike). The movement
@@ -284,6 +385,16 @@ fn explode(payload: &[u8]) -> Result<Vec<u8>> {
 /// Its steering (player_input: sideways and forward floats, a flags byte) becomes 1.21.2's key flags.
 pub(super) fn serverbound(state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
     use packet_ids::play::serverbound as sb;
+    // ClientInformation gained its particle status in 1.21.2: a 1.21.1 client's ends before it.
+    if (state, id)
+        == (
+            State::Configuration,
+            packet_ids::configuration::serverbound::CLIENT_INFORMATION,
+        )
+        || (state, id) == (State::Play, sb::CLIENT_INFORMATION)
+    {
+        return client_information(payload).map(Some);
+    }
     if state != State::Play {
         return Ok(None);
     }
@@ -299,9 +410,62 @@ pub(super) fn serverbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             out.push(on_ground & 1);
             Ok(Some(out))
         }
+        sb::CONTAINER_CLOSE => container_close(payload).map(Some),
         sb::PLAYER_INPUT => player_input(payload).map(Some),
+        sb::USE_ITEM_ON => use_item_on(payload).map(Some),
         _ => Ok(None),
     }
+}
+
+/// A 1.21.1 client's container_close window id is a byte where 1.21.2 has a VarInt (the
+/// mirror of the clientbound conversion in this module's header list).
+fn container_close(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let window = r.u8()?;
+    if r.remaining() != 0 {
+        return Err(Error::new("1.21.1 container_close with trailing bytes"));
+    }
+    let mut w = Writer::new();
+    w.varint(i32::from(window));
+    Ok(w.data)
+}
+
+/// A 1.21.1 client's use_item_on ends its block hit with `inside` and goes straight to the sequence; 1.21.2 added
+/// the world-border flag between them (`BlockHitResult` in `FriendlyByteBuf`, read by javap on both clients). The
+/// client was never at a world border hit: the flag is false.
+fn use_item_on(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    w.varint(r.varint()?);
+    w.bytes(r.bytes(8)?);
+    w.varint(r.varint()?);
+    for _ in 0..3 {
+        w.f32(r.f32()?);
+    }
+    w.bool(r.bool()?);
+    w.bool(false);
+    w.varint(r.varint()?);
+    if r.remaining() != 0 {
+        return Err(Error::new("1.21.1 use_item_on with trailing bytes"));
+    }
+    Ok(w.data)
+}
+
+/// 1.21.1's client information with 1.21.2's particle status after it: all particles
+/// (ParticleStatus.ALL, the default the client had no option for).
+fn client_information(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    w.string(&r.string(16)?);
+    w.i8(r.i8()?);
+    w.varint(r.varint()?);
+    w.bool(r.bool()?);
+    w.u8(r.u8()?);
+    w.varint(r.varint()?);
+    w.bool(r.bool()?);
+    w.bool(r.bool()?);
+    w.varint(0);
+    Ok(w.data)
 }
 
 /// 1.21.1's steering as 1.21.2's key flags: the sign of forward (0x01 forward, 0x02 backward) and of sideways
@@ -358,22 +522,234 @@ pub(super) fn entity_position_sync(
     Ok(Some(w.data))
 }
 
+/// 1.21.2's set_cursor_item and set_player_inventory as the container_set_slot 1.21.1 sent for them (still 1.21.2's
+/// layout, which `window_down` then writes as 1.21.1's): window -1, slot -1 for the carried stack
+/// (`ServerPlayer`'s synchroniser, `ClientboundContainerSetSlotPacket(-1, stateId, -1, stack)`), and window -2 for
+/// a slot of the player's inventory by its index (`Inventory`, `ClientboundContainerSetSlotPacket(-2, 0, slot,
+/// stack)`). The client ignores the state id of both. The stack's bytes pass unchanged: `down` renumbers the stack
+/// when it rewrites this packet, so writing it here under the synchronised map would renumber its enchantments
+/// twice (mending, the client's 1, sent as the pinned 1 it is not).
+pub(super) fn slot_sync(state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    use packet_ids::play::clientbound as cb;
+    if state != State::Play {
+        return Ok(None);
+    }
+    let mut r = Reader::new(payload);
+    let (container, slot) = match id {
+        cb::SET_CURSOR_ITEM => (-1, -1),
+        cb::SET_PLAYER_INVENTORY => {
+            let slot = i16::try_from(r.varint()?)
+                .map_err(|_| Error::new("set_player_inventory slot out of range"))?;
+            (-2, slot)
+        }
+        _ => return Ok(None),
+    };
+    let stack = r.position();
+    crate::item::Slot::read(&mut r)?;
+    let mut w = Writer::new();
+    w.varint(container);
+    w.varint(0);
+    w.i16(slot);
+    w.bytes(&payload[stack..r.position()]);
+    Ok(Some(w.data))
+}
+
+/// 1.21.2's cooldown (the group as an identifier) as 1.21.1's: the item's registry id of the client's release. A
+/// group that is no item of that release has no id to be sent as: `None`, and the packet is not sent.
+pub(super) fn cooldown(
+    version: crate::adapter::ServerVersion,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    use crate::adapter::{v1_20_6_ids, v1_21_1_ids};
+    let cooldown = play::Cooldown::read(&mut Reader::new(payload))?;
+    let names = if version.at_most(crate::adapter::ServerVersion::V1_20_6) {
+        v1_20_6_ids::ITEM_NAMES
+    } else {
+        v1_21_1_ids::ITEM_NAMES
+    };
+    let Some(item) = names.iter().position(|name| *name == cooldown.group) else {
+        return Ok(None);
+    };
+    let mut w = Writer::new();
+    w.varint(item as i32);
+    w.varint(cooldown.duration);
+    Ok(Some(w.data))
+}
+
 #[cfg(test)]
 mod tests {
     //! Each change written here is read back with `translate`'s 1.21.1 reader: 1.21.1's layout, 1.21.2's and back.
     use super::*;
     use crate::adapter::{ServerVersion, session::Session, translate};
 
+    #[test]
+    fn a_clock_stopped_at_zero_is_sent_as_minus_one() {
+        let time = |day: i64, ticking: bool| {
+            let mut w = Writer::new();
+            w.i64(5);
+            w.i64(day);
+            w.bool(ticking);
+            let out = set_time(&w.data).unwrap();
+            let mut r = Reader::new(&out);
+            r.i64().unwrap();
+            r.i64().unwrap()
+        };
+        assert_eq!(time(0, false), -1);
+        assert_eq!(time(0, true), 0);
+        assert_eq!(time(6000, false), -6000);
+        assert_eq!(time(6000, true), 6000);
+    }
+
+    /// 1.21.4's `set_entity_data` payload (literal bytes) through `step`, as the bytes written back.
+    fn through(
+        bytes: &[u8],
+        kind: i32,
+        step: impl Fn(Option<i32>, &mut crate::packets::play::SetEntityData),
+    ) -> Vec<u8> {
+        use crate::buf::{Codec, Reader, Writer};
+        let mut d =
+            <crate::packets::play::SetEntityData as Codec<_>>::read(&mut Reader::new(bytes))
+                .unwrap();
+        step(Some(kind), &mut d);
+        let mut w = Writer::new();
+        <crate::packets::play::SetEntityData as Codec<_>>::write(&d, &mut w);
+        w.data
+    }
+
+    /// 1.21.4's arrow (entity 5; the flags and pierce level at 8 and 9) has `in_ground` at 10 and the effect
+    /// colour (-1) at 11; 1.21.1's colour is at 10.
+    #[test]
+    fn an_arrow_loses_in_ground_and_its_colour_moves_down() {
+        use crate::adapter::pinned_ids::entity_type::ARROW;
+        let newer = [
+            5, 8, 0, 0, 9, 0, 0, 10, 8, 1, 11, 1, 255, 255, 255, 255, 15, 255,
+        ];
+        assert_eq!(
+            through(&newer, ARROW, entity_data),
+            [5, 8, 0, 0, 9, 0, 0, 10, 1, 255, 255, 255, 255, 15, 255]
+        );
+    }
+
+    #[test]
+    fn a_spectral_arrow_loses_in_ground_and_a_trident_s_fields_move_down() {
+        use crate::adapter::pinned_ids::entity_type::{SPECTRAL_ARROW, TRIDENT};
+        assert_eq!(
+            through(&[5, 8, 0, 0, 10, 8, 1, 255], SPECTRAL_ARROW, entity_data),
+            [5, 8, 0, 0, 255]
+        );
+        // in_ground, loyalty 3, foil
+        let trident = [5, 10, 8, 0, 11, 0, 3, 12, 8, 1, 255];
+        assert_eq!(
+            through(&trident, TRIDENT, entity_data),
+            [5, 10, 0, 3, 11, 8, 1, 255]
+        );
+    }
+
+    /// The baby flag at 16 goes for the squid and the glow squid (dark ticks 17 move to 16); the dolphin's
+    /// treasure position, got-fish and moistness (17 to 19) move to 16 to 18.
+    #[test]
+    fn the_baby_flag_of_the_water_animals_goes_and_what_follows_moves_down() {
+        use crate::adapter::pinned_ids::entity_type::{DOLPHIN, GLOW_SQUID, SQUID};
+        assert_eq!(through(&[5, 16, 8, 1, 255], SQUID, entity_data), [5, 255]);
+        assert_eq!(
+            through(&[5, 16, 8, 0, 17, 1, 40, 255], GLOW_SQUID, entity_data),
+            [5, 16, 1, 40, 255]
+        );
+        let dolphin = [
+            5, 16, 8, 1, 17, 10, 0, 0, 0, 0, 0, 0, 0, 0, 18, 8, 1, 19, 1, 3, 255,
+        ];
+        assert_eq!(
+            through(&dolphin, DOLPHIN, entity_data),
+            [5, 16, 10, 0, 0, 0, 0, 0, 0, 0, 0, 17, 8, 1, 18, 1, 3, 255]
+        );
+    }
+
+    /// 1.21.1 has no salmon variant: 1.21.4's at 17 goes.
+    #[test]
+    fn a_salmon_has_no_variant() {
+        use crate::adapter::pinned_ids::entity_type::SALMON;
+        assert_eq!(
+            through(&[6, 16, 8, 1, 17, 1, 2, 255], SALMON, entity_data),
+            [6, 16, 8, 1, 255]
+        );
+    }
+
+    /// A 1.21.1 client's information (no particle status) reads as 1.21.2's with all particles.
+    #[test]
+    fn client_information_gains_the_particle_status() {
+        use crate::packets::configuration::ClientInformation;
+        let mut older = Writer::new();
+        older.string("fr_ch");
+        older.i8(12);
+        older.varint(1);
+        older.bool(true);
+        older.u8(0x7f);
+        older.varint(0);
+        older.bool(false);
+        older.bool(true);
+        for state in [State::Configuration, State::Play] {
+            let id = if state == State::Play {
+                packet_ids::play::serverbound::CLIENT_INFORMATION
+            } else {
+                packet_ids::configuration::serverbound::CLIENT_INFORMATION
+            };
+            let up = serverbound(state, id, &older.data).unwrap().unwrap();
+            let p = ClientInformation::read(&mut Reader::new(&up)).unwrap();
+            assert_eq!(
+                (p.language.as_str(), p.view_distance, p.chat_visibility),
+                ("fr_ch", 12, 1)
+            );
+            assert_eq!((p.model_customisation, p.main_hand), (0x7f, 0));
+            assert!(p.chat_colors && !p.text_filtering && p.allows_listing);
+            assert_eq!(p.particle_status, 0);
+        }
+    }
+
     /// Through the reader and back: `payload` (1.21.1's) must come out as it went in.
     fn round_trip(id: i32, payload: &[u8]) {
         let session = Session::new(ServerVersion::V1_21_1);
-        let up = translate::v1_21_1::clientbound(&session, State::Play, id, payload)
+        let up = translate::client_layout_v1_21_1::clientbound(&session, State::Play, id, payload)
             .unwrap()
             .expect("the reader changes this packet");
         let down = clientbound(State::Play, id, &up)
             .unwrap()
             .expect("the writer changes it");
         assert_eq!(down, payload, "packet {id}");
+    }
+
+    #[test]
+    fn a_cooldown_group_takes_the_clients_item_id() {
+        let _ids =
+            super::super::ClientIds(super::super::CLIENT_IDS.replace(ServerVersion::V1_21_1.ids()));
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:ender_pearl".into(),
+                duration: 20,
+            },
+            &mut body,
+        );
+        let down = cooldown(ServerVersion::V1_21_1, &body.data)
+            .unwrap()
+            .unwrap();
+        let mut want = Writer::new();
+        want.varint(993);
+        want.varint(20);
+        assert_eq!(down, want.data);
+        // A group the client has no item for is not sent.
+        let mut body = Writer::new();
+        play::Cooldown::write(
+            &play::Cooldown {
+                group: "minecraft:no_such_item".into(),
+                duration: 5,
+            },
+            &mut body,
+        );
+        assert!(
+            cooldown(ServerVersion::V1_21_1, &body.data)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -384,7 +760,7 @@ mod tests {
         assert_eq!(down.len(), 21);
         assert_eq!(down[20], 0);
         let session = Session::new(ServerVersion::V1_21_1);
-        let up = translate::v1_21_1::clientbound(&session, State::Login, id, &down)
+        let up = translate::client_layout_v1_21_1::clientbound(&session, State::Login, id, &down)
             .unwrap()
             .unwrap();
         assert_eq!(up, profile);
@@ -402,6 +778,28 @@ mod tests {
         w.varint(4);
         w.i16(2);
         round_trip(packet_ids::play::clientbound::CONTAINER_SET_SLOT, &w.data);
+    }
+
+    /// A 1.21.1 client's container_close window id is a byte; 200 widens to its VarInt.
+    #[test]
+    fn a_1_21_1_container_close_window_id_widens_to_a_varint() {
+        assert_eq!(
+            serverbound(
+                State::Play,
+                packet_ids::play::serverbound::CONTAINER_CLOSE,
+                &[200]
+            )
+            .unwrap(),
+            Some(vec![0xc8, 0x01])
+        );
+        assert!(
+            serverbound(
+                State::Play,
+                packet_ids::play::serverbound::CONTAINER_CLOSE,
+                &[1, 2]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -559,6 +957,7 @@ mod tests {
             path: play::PositionPath::Linear([1.5, 70.0, -3.0]),
             yaw: 45.0,
             pitch: 10.0,
+            head_yaw: 45.0,
             on_ground: true,
         })
         .encode();
@@ -591,11 +990,14 @@ mod tests {
 
     #[test]
     fn an_explosion_is_1_21_1_s_bytes() {
-        // 1.21.2 layout in: centre, a knockback, the particle (id 5, no data), the sound inline ("a:b", no range).
+        // 1.21.2's explode: centre, a knockback (three doubles), the particle (id 5, no data), the sound inline
+        // ("a:b", no range).
         let mut i = Writer::new();
         [1.0, 2.0, 3.0].iter().for_each(|v| i.f64(*v));
         i.bool(true);
-        [0.5, 0.0, -1.0].iter().for_each(|v| i.f64(*v));
+        i.f64(0.5);
+        i.f64(0.0);
+        i.f64(-1.0);
         i.varint(5);
         i.varint(0);
         i.string("a:b");
@@ -614,5 +1016,39 @@ mod tests {
         e.string("a:b");
         e.bool(false);
         assert_eq!(out, e.data);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The 1.21.1 client's use_item_on (no world-border flag) reaches 26.3's reader with the flag false.
+    #[test]
+    fn a_1_21_1_use_item_on_gains_the_world_border_flag() {
+        // The same independent vanilla bytes as translate's test: 1.21.1's and 1.21.2's ServerboundUseItemOnPacket.
+        let old = hex("010000007fffffd040023e8000003f0000003f40000001ac02");
+        let modern = hex("010000007fffffd040023e8000003f0000003f4000000101ac02");
+        // Byte 22 is `inside`, byte 23 the world-border flag (set in the 1.21.2 bytes).
+        let mut with_flag = modern.clone();
+        with_flag[23] = 0;
+        assert_eq!(
+            serverbound(
+                State::Play,
+                packet_ids::play::serverbound::USE_ITEM_ON,
+                &old
+            )
+            .unwrap(),
+            Some(with_flag.clone())
+        );
+        let p = play::UseItemOn::read(&mut Reader::new(&with_flag)).unwrap();
+        assert!(p.inside && !p.world_border);
+        assert_eq!(p.sequence, 300);
+        assert!(use_item_on(&old[..old.len() - 1]).is_err());
+        let mut trailing = old;
+        trailing.push(0);
+        assert!(use_item_on(&trailing).is_err());
     }
 }

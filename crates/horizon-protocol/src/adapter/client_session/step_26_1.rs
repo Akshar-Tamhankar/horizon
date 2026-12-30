@@ -1,5 +1,5 @@
 //! 26.2 to 26.1: the mirror of `translate`'s `v26_1` (26.1 to 26.2), for a [`super::ClientSession`] whose client
-//! is 26.1 (roadmap `older-clients`). What the pinned release sends is in 26.2's layout by then ([`super::world`]
+//! is 26.1. What the pinned release sends is in 26.2's layout by then ([`super::world`]
 //! and [`super::super::layout_26_2`]); this writes 26.1's.
 //!
 //! Only the packets `v26_1` changes are here; translate's `v26_1` renumbers no id itself, so none is added or
@@ -82,7 +82,7 @@ fn login(payload: &[u8]) -> Result<Vec<u8>> {
     for _ in 0..3 {
         r.bool()?;
     }
-    translate::spawn_info(&mut r)?;
+    translate::spawn_info(&mut r, crate::adapter::ServerVersion::V26_2)?;
     let at = r.position();
     r.bool()?;
     let mut body = payload[..at].to_vec();
@@ -142,7 +142,7 @@ mod tests {
         adapter::{ServerVersion, Session},
         packets::play,
     };
-    use horizon_world::nbt::Tag;
+    use horizon_core::nbt::Tag;
 
     use packet_ids::play::clientbound as cb;
 

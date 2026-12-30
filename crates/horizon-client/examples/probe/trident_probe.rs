@@ -36,7 +36,9 @@ pub fn main() -> Result<()> {
     let root = PathBuf::from(&args[0]);
     let dir = PathBuf::from(&args[1]);
     let assets = Assets::load(&root)?;
-    let render = assets.reload(&root)?;
+    let render = assets.reload(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))?;
     let mut scene = World::test_scene(&assets, &render, 1)?;
     fs::write(
         dir.join("scene.json"),
@@ -47,8 +49,8 @@ pub fn main() -> Result<()> {
     if args[2] == "--describe" {
         return Ok(());
     }
-    let binding = collisions::load(&root, assets.registry)?;
-    let facts = BlockFacts::load(&root, assets.registry)?;
+    let binding = collisions::load(&root, &assets.registry)?;
+    let facts = BlockFacts::load(&root, &assets.registry)?;
     let side = &args[2];
     let mut out = std::io::BufWriter::new(fs::File::create(dir.join(format!("rust-{side}.txt")))?);
     for line in std::io::BufReader::new(fs::File::open(dir.join("inputs.txt"))?).lines() {

@@ -114,7 +114,7 @@ impl KeepWorldBlock {
                 let b = b
                     .as_str()
                     .ok_or(DecodeError::Field("keep_world_block blocks"))?;
-                Ok(crate::worldgen::tags::identifier(b)?.to_string())
+                crate::worldgen::tags::identifier(b)
             })
             .collect::<Result<_, DecodeError>>()?;
         Ok(Self { blocks })
@@ -225,15 +225,16 @@ impl MineshaftSkyView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        heightmap::HeightmapType,
-        worldgen::{
-            anchor::WorldGenerationContext,
-            placement::PlacementQueryError,
-            structure::{BoundingBox, Rotation},
-        },
-    };
     use serde_json::json;
+    use {
+        crate::{
+            heightmap::HeightmapType,
+            worldgen::{
+                anchor::WorldGenerationContext, placement::PlacementQueryError, structure::Rotation,
+            },
+        },
+        horizon_core::bounding_box::BoundingBox,
+    };
 
     /// Sea level 63; every block of the world is `world`; marks recorded.
     struct Sea {

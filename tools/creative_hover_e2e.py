@@ -3,7 +3,7 @@
 
 Runs an isolated integrated-server client. Samples quarter-pixel positions
 between Creative grid slots, grid rows, and hotbar slots, plus Survival and
-outside-slot controls. Requires prepared 26.3 resources, built binaries and Pillow.
+outside-slot controls. Requires prepared 26.4.1 resources, built binaries and Pillow.
 """
 import argparse
 import json
@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--game', type=Path, default=ROOT / 'target/fast/horizon-client')
-    parser.add_argument('--ctl', type=Path, default=ROOT / 'target/fast/horizon-ctl')
-    parser.add_argument('--resources', type=Path, default=ROOT / '.local/horizon-client/26.3')
+    parser.add_argument('--game', type=Path, default=lab.binary(ROOT / 'target/fast', 'horizon-client'))
+    parser.add_argument('--ctl', type=Path, default=lab.binary(ROOT / 'target/fast', 'horizon-ctl'))
+    parser.add_argument('--resources', type=Path, default=lab.RESOURCES)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     output = (args.output or Path(tempfile.mkdtemp(prefix='creative-hover-'))).resolve()

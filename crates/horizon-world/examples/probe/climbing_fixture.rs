@@ -1,15 +1,17 @@
 use horizon_core::position::BlockPos;
-use horizon_world::{
-    climbing::{ClimbingRegistry, ClimbingWorld, on_climbable},
-    nbt::{self, Limits},
-    registry::{BlockRegistry, BlockStateId},
-};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::{nbt, nbt::Limits},
+    horizon_world::{
+        climbing::{ClimbingRegistry, ClimbingWorld, on_climbable},
+        registry::{BlockRegistry, BlockStateId},
+    },
 };
 fn pos(v: &Value) -> BlockPos {
     BlockPos::new(
@@ -121,7 +123,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_climbable_tag(BlockStateId(u32::MAX))
             .is_err()
     );
-    assert!(std::ptr::eq(bindings[0].registry(), &registry));
+    assert!(bindings[0].registry().same_installation(&registry));
     let mut out = io::BufWriter::new(fs::File::create(dir.join("rust.txt"))?);
     for line in fs::read_to_string(dir.join("inputs.txt"))?.lines() {
         let f: Value = serde_json::from_str(line)?;

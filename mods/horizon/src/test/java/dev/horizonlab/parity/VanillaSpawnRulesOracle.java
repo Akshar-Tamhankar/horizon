@@ -58,7 +58,7 @@ public final class VanillaSpawnRulesOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null, null, null, null, null, null, List.of(), false); }
         RegistryAccess registries;
         Map<Integer, BlockState> column = new HashMap<>();
         int x0, z0, sky, block, darken, sea, surface;
@@ -165,6 +165,9 @@ public final class VanillaSpawnRulesOracle {
                     int y = Integer.parseInt(c.getOrDefault("y", "64"));
                     level.x0 = Integer.parseInt(c.getOrDefault("x", "8"));
                     level.z0 = Integer.parseInt(c.getOrDefault("z", "8"));
+                    level.border = new WorldBorder();
+                    level.border.setCenter(Double.parseDouble(c.getOrDefault("borderx", "0")), Double.parseDouble(c.getOrDefault("borderz", "0")));
+                    level.border.setSize(Double.parseDouble(c.getOrDefault("bordersize", "59999968")));
                     level.column.clear();
                     for (var e : c.entrySet()) {
                         if (e.getKey().startsWith("at")) {
@@ -198,7 +201,11 @@ public final class VanillaSpawnRulesOracle {
                     EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(c.get("type")));
                     EntitySpawnReason reason = EntitySpawnReason.valueOf(c.getOrDefault("reason", "natural").toUpperCase(Locale.ROOT));
                     BlockPos pos = new BlockPos(level.x0, y, level.z0);
-                    if (c.getOrDefault("mode", "").equals("obstruction")) {
+                    if (c.getOrDefault("mode", "").equals("empty_spawn")) {
+                        var state = level.getBlockState(pos);
+                        boolean empty = net.minecraft.world.level.NaturalSpawner.isValidEmptySpawnBlock(level, pos, state, state.getFluidState(), type);
+                        w.println(c.get("name") + " empty=" + empty + " signal=" + state.isSignalSource());
+                    } else if (c.getOrDefault("mode", "").equals("obstruction")) {
                         level.unobstructed = !c.getOrDefault("unobstructed", "1").equals("0");
                         var entity = type.create(level, EntitySpawnReason.LOAD);
                         if (entity != null) entity.setPosRaw(level.x0 + 0.5, y, level.z0 + 0.5);

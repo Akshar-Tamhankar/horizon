@@ -5,6 +5,8 @@
 //! Most packets that carry registry ids are decoded with the older version's ids renumbered as they are read
 //! ([`ids::renumbering`]) and encoded again for Horizon; ids in plain fields are renumbered between the two.
 //! A packet whose layout changed is read in the older layout by hand here.
+use std::borrow::Cow;
+
 use super::{
     ServerVersion,
     ids::{self, Ids, Way},
@@ -12,11 +14,30 @@ use super::{
 };
 use crate::{
     Result, State,
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Opt, Reader, Vec3d, Writer},
     chunk::{Paletted, Section, Strategy},
     ids as packet_ids,
     packets::{configuration, play},
 };
+
+pub(super) mod v1_20_2;
+pub(super) mod v1_20_3;
+mod v1_20_5;
+pub(super) mod v1_21_1;
+mod v1_21_3;
+mod v1_21_4;
+mod v1_21_5;
+mod v26_3;
+mod v26_4;
+
+pub(super) fn game_rule_up(payload: &[u8]) -> Result<Vec<u8>> {
+    v26_4::game_rule_up(payload)
+}
+
+pub(super) fn old_experience_orb(session: &Session, payload: &[u8]) -> Result<(i32, Vec<u8>)> {
+    v1_21_4::experience_orb(session, payload)
+}
+pub(super) mod v1_21_8;
 
 impl Ids {
     /// The table of a registry tags are sent for, by its name; registries the protocol syncs from the
@@ -51,10 +72,116 @@ pub fn clientbound(
     id: i32,
     payload: &[u8],
 ) -> Result<Option<(i32, Option<Vec<u8>>)>> {
+    // 26.4 lays every clientbound packet out as the pinned version does.
+    if session.version == ServerVersion::V26_4 {
+        return Ok(Some((id, None)));
+    }
     let Some(ids) = session.version.ids() else {
         return Ok(Some((id, None)));
     };
+    // An older server's RSA encryption request and compression packet stay in its own layout: the client
+    // reads them with [`super::session::LegacyHello`] and applies the threshold at once (`net.rs`). The
+    // login finished still goes through the steps below, which end it in 26.3's layout.
+    if state == State::Login
+        && matches!(
+            id,
+            packet_ids::login::clientbound::KEY | packet_ids::login::clientbound::SETUP_COMPRESSION
+        )
+    {
+        return Ok(Some((id, None)));
+    }
     use packet_ids::play::clientbound as cb;
+    let normalized_text = if session.version.at_most(ServerVersion::V1_20_2) {
+        v1_20_2::text::clientbound(session, state, id, payload)?
+    } else {
+        None
+    };
+    let payload = normalized_text.as_deref().unwrap_or(payload);
+    if session.version.at_most(ServerVersion::V1_20_2) && state == State::Play {
+        match id {
+            cb::SET_SCORE => {
+                return v1_20_2::set_score(session, payload)
+                    .map(|(id, body)| Some((id, Some(body))));
+            }
+            cb::EXPLODE => {
+                return v1_20_2::explosion(session, payload).map(|body| Some((id, Some(body))));
+            }
+            _ => {}
+        }
+    }
+    if session.version.at_most(ServerVersion::V1_20_3)
+        && (state, id)
+            == (
+                State::Configuration,
+                packet_ids::configuration::clientbound::REGISTRY_DATA,
+            )
+    {
+        let mut r = Reader::new(payload);
+        let packets = super::legacy::split_registry_data(&r.nbt()?)?;
+        if r.remaining() != 0 || packets.is_empty() {
+            return Err(crate::Error::new("invalid legacy registry packet"));
+        }
+        *session.legacy_items.lock().unwrap() = Default::default();
+        let mut bodies = Vec::new();
+        for packet in packets {
+            super::legacy::remember(session, &packet);
+            let mut w = Writer::new();
+            configuration::RegistryData::write(&packet, &mut w);
+            v1_21_4::registry_data(session, &w.data)?;
+            bodies.push(w.data);
+        }
+        let first = bodies.remove(0);
+        session
+            .incoming
+            .lock()
+            .unwrap()
+            .extend(bodies.into_iter().map(|body| (id, body)));
+        return Ok(Some((id, Some(first))));
+    }
+    if session.version.at_most(ServerVersion::V1_20_3) && state == State::Play {
+        match id {
+            cb::EXPLODE => {
+                return v1_20_3::explosion(session, payload).map(|body| Some((id, Some(body))));
+            }
+            cb::MERCHANT_OFFERS => {
+                return v1_20_3::merchant_offers(session, payload)
+                    .map(|body| Some((id, Some(body))));
+            }
+            cb::SET_EQUIPMENT => {
+                return v1_20_3::equipment(session, payload).map(|body| Some((id, Some(body))));
+            }
+            _ => {}
+        }
+    }
+    if session.version.at_most(ServerVersion::V1_21_1) && state == State::Play {
+        if matches!(id, cb::UPDATE_RECIPES | cb::PLACE_GHOST_RECIPE) {
+            return v1_21_1::recipes::clientbound(session, id, payload)
+                .map(|body| body.map(|body| (id, Some(body))));
+        }
+        if id == cb::CONTAINER_SET_SLOT {
+            // The old client ignored a window that was neither its menu nor -1 (cursor) or -2
+            // (inventory), rather than disconnecting.
+            if matches!(payload.first().map(|&b| b as i8), Some(i8::MIN..=-3)) {
+                return Ok(None);
+            }
+            if let Some((id, body)) = v1_21_1::container_slot(session, payload)? {
+                return Ok(Some((id, Some(body))));
+            }
+        }
+        if id == cb::EXPLODE {
+            return v1_21_1::explosion(session, payload).map(|body| Some((id, Some(body))));
+        }
+    }
+    if session.version.at_most(ServerVersion::V1_21_4)
+        && state == State::Configuration
+        && id == packet_ids::configuration::clientbound::REGISTRY_DATA
+    {
+        v1_21_4::registry_data(session, payload)?;
+    }
+    let _trims = (session.version.at_most(ServerVersion::V1_21_4)
+        && state == State::Play
+        && matches!(id, cb::RECIPE_BOOK_ADD | cb::PLACE_GHOST_RECIPE))
+    .then(|| ids::trim_patterns(session.trim_patterns.lock().unwrap().clone()));
     // 1.21.11's configuration ends with the world clocks 26.1 syncs as a registry.
     if session.version.at_most(ServerVersion::V1_21_11)
         && (state, id)
@@ -63,27 +190,44 @@ pub fn clientbound(
                 packet_ids::configuration::clientbound::FINISH_CONFIGURATION,
             )
     {
-        session
-            .incoming
-            .lock()
-            .unwrap()
-            .push_back((id, payload.to_vec()));
+        let clocks = v1_21_11::world_clocks();
+        let mut incoming = session.incoming.lock().unwrap();
+        let mut registries = legacy_registries(session);
+        registries.push(clocks);
+        let first = registries.remove(0);
+        incoming.extend(
+            registries
+                .into_iter()
+                .map(|body| (packet_ids::configuration::clientbound::REGISTRY_DATA, body)),
+        );
+        incoming.push_back((id, payload.to_vec()));
         return Ok(Some((
             packet_ids::configuration::clientbound::REGISTRY_DATA,
-            Some(v1_21_11::world_clocks()),
+            Some(first),
         )));
     }
+    // The 26.1 login step and final spawn-info read both consume the old
+    // dimension name. Keep the same connection snapshot across the two reads.
+    let _legacy_dimensions = if matches!((state, id), (State::Play, cb::LOGIN | cb::RESPAWN)) {
+        session.legacy_registry_context()
+    } else {
+        None
+    };
     // A release at a time: an older server's packets are brought to 26.2's layout first, oldest step first.
     let mut before: Option<Vec<u8>> = None;
     type Step = fn(&Session, State, i32, &[u8]) -> Result<Option<Vec<u8>>>;
-    let steps: [(ServerVersion, Step); 7] = [
-        (ServerVersion::V1_20_6, v1_20_6::clientbound),
+    let steps: [(ServerVersion, Step); 11] = [
+        (ServerVersion::V1_20_2, v1_20_2::clientbound),
+        (ServerVersion::V1_20_3, v1_20_3::clientbound),
+        (ServerVersion::V1_20_6, v1_20_5::clientbound),
         (ServerVersion::V1_21_1, v1_21_1::clientbound),
+        (ServerVersion::V1_21_3, v1_21_3::clientbound),
         (ServerVersion::V1_21_4, v1_21_4::clientbound),
         (ServerVersion::V1_21_5, v1_21_5::clientbound),
         (ServerVersion::V1_21_8, v1_21_8::clientbound),
         (ServerVersion::V1_21_11, v1_21_11::clientbound),
         (ServerVersion::V26_1, v26_1::clientbound),
+        (ServerVersion::V26_3, v26_3::clientbound),
     ];
     for (from, step) in steps {
         if session.version.at_most(from)
@@ -108,47 +252,122 @@ pub fn clientbound(
             }
             strip_id(p.encode())
         }
-        (State::Play, cb::LOGIN) => login(payload)?,
-        (State::Play, cb::RESPAWN) => respawn(payload)?,
-        (State::Play, cb::LEVEL_CHUNK_WITH_LIGHT) => chunk(ids, payload)?,
-        (State::Play, cb::LIGHT_UPDATE) => light_update(payload)?,
-        (State::Play, cb::UPDATE_ADVANCEMENTS) => advancements(ids, payload)?,
-        (State::Play, cb::LEVEL_PARTICLES) => particles(ids, payload)?,
-        (State::Play, cb::EXPLODE) => {
-            // 26.3 adds whether the blast's sound plays, last; 26.2 always played it.
-            let mut body = payload.to_vec();
-            body.push(1);
-            redecode(ids, id, &body)?
+        (State::Play, cb::LOGIN) => {
+            session.legacy_boats.lock().unwrap().clear();
+            session.legacy_metadata.lock().unwrap().clear();
+            let body = login(session, payload, session.version)?;
+            let login = play::Login::read(&mut Reader::new(&body))?;
+            *session.local_player.lock().unwrap() = Some((login.player_id, false));
+            *session.dimension.lock().unwrap() = login.spawn.dimension;
+            // The local player receives no AddEntity packet; its metadata still needs the player step.
+            session
+                .kinds
+                .lock()
+                .unwrap()
+                .insert(login.player_id, packet_ids_entity::PLAYER);
+            body
         }
-        (State::Play, cb::MOVE_ENTITY_POS) => move_entity(payload, true, false)?,
-        (State::Play, cb::MOVE_ENTITY_POS_ROT) => move_entity(payload, true, true)?,
-        (State::Play, cb::MOVE_ENTITY_ROT) => move_entity(payload, false, true)?,
-        (State::Play, cb::ENTITY_POSITION_SYNC) => position_sync(payload)?,
-        (State::Play, cb::ANIMATE) => {
+        (State::Play, cb::RESPAWN) => {
+            if let Some((_, shift)) = session.local_player.lock().unwrap().as_mut() {
+                *shift = false;
+            }
+            let body = respawn(session, payload, session.version)?;
+            let dimension = play::Respawn::read(&mut Reader::new(&body))?
+                .spawn
+                .dimension;
+            if *session.dimension.lock().unwrap() != dimension {
+                session.legacy_boats.lock().unwrap().clear();
+                session.legacy_metadata.lock().unwrap().clear();
+            }
+            *session.dimension.lock().unwrap() = dimension;
+            body
+        }
+        (State::Play, cb::LEVEL_CHUNK_WITH_LIGHT) => chunk(session, ids, payload)?,
+        (State::Play, cb::LIGHT_UPDATE) => light_update(session, payload)?,
+        (State::Play, cb::UPDATE_ADVANCEMENTS) => {
+            let _legacy = session.legacy_item_context();
+            advancements(ids, payload, session.version.at_most(ServerVersion::V26_2))?
+        }
+        // 26.3 lays both out as 26.4 does: only their registry ids are renumbered.
+        (State::Play, cb::LEVEL_PARTICLES) => {
+            let _legacy = session.legacy_item_context();
+            if session.version.at_most(ServerVersion::V26_2) {
+                particles(ids, payload)?
+            } else {
+                redecode(ids, id, payload)?
+            }
+        }
+        (State::Play, cb::EXPLODE) => {
+            // 26.4's explode carries no knockback and no sound flag; the steps above
+            // end in 26.3's layout (26.2's, for a 26.2 or older server, with the flag
+            // 26.3 adds last appended: 26.2 always played the sound).
+            let mut body = payload.to_vec();
+            if session.version.at_most(ServerVersion::V26_2) {
+                body.push(1);
+            }
+            explode_from_26_3(session, &body)?
+        }
+        (State::Play, cb::MOVE_ENTITY_POS) if session.version.at_most(ServerVersion::V26_2) => {
+            move_entity(payload, true, false)?
+        }
+        (State::Play, cb::MOVE_ENTITY_POS_ROT) if session.version.at_most(ServerVersion::V26_2) => {
+            move_entity(payload, true, true)?
+        }
+        (State::Play, cb::MOVE_ENTITY_ROT) if session.version.at_most(ServerVersion::V26_2) => {
+            move_entity(payload, false, true)?
+        }
+        (State::Play, cb::ENTITY_POSITION_SYNC)
+            if session.version.at_most(ServerVersion::V26_2) =>
+        {
+            position_sync(payload)?
+        }
+        (State::Play, cb::MOVE_ENTITY_POS | cb::MOVE_ENTITY_POS_ROT)
+            if session.version == ServerVersion::V26_3 =>
+        {
+            stepped_move_from_26_3(payload)?
+        }
+        (State::Play, cb::ENTITY_POSITION_SYNC) if session.version == ServerVersion::V26_3 => {
+            position_sync_from_26_3(payload)?
+        }
+        (State::Play, cb::ANIMATE) if session.version.at_most(ServerVersion::V26_2) => {
             return animate(payload).map(|(id, body)| Some((id, Some(body))));
         }
         (State::Play, cb::ADD_ENTITY) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::AddEntity(e) = &mut p {
+                session.legacy_metadata.lock().unwrap().forget(e.id);
                 let falling_block = ids.entity_type.down(packet_ids_entity::FALLING_BLOCK);
                 if Some(e.kind) == falling_block {
                     e.data = ids.block_state.up(e.data).unwrap_or(0);
                 }
-                // An unknown server type may name an unrelated mob in the pinned registry.
                 let Some(kind) = ids.entity_type.up(e.kind) else {
                     return Ok(None);
                 };
                 e.kind = kind;
+                if session.version.at_most(ServerVersion::V1_21_1) {
+                    v1_21_1::boats::spawn(session, ids.entity_type.down(e.kind), e);
+                }
+            }
+            strip_id(p.encode())
+        }
+        (State::Play, cb::OPEN_SCREEN) => {
+            // 26.4 put its jukebox menu at 8: every older menu from the anvil on moves up one.
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::OpenScreen(screen) = &mut p {
+                screen.menu = ids
+                    .menu
+                    .up(screen.menu)
+                    .ok_or_else(|| crate::Error::new("unknown legacy menu type"))?;
             }
             strip_id(p.encode())
         }
         (State::Play, cb::BLOCK_ENTITY_DATA) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::BlockEntityData(b) = &mut p {
-                // Match the chunk path: the block still draws without an unsupported block entity.
                 let Some(kind) = ids.block_entity_type.up(b.kind) else {
                     return Ok(None);
                 };
+                v1_20_3::upgrade_block_entity(session, b.kind, &mut b.tag);
                 b.kind = kind;
             }
             strip_id(p.encode())
@@ -157,6 +376,20 @@ pub fn clientbound(
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::BlockUpdate(b) = &mut p {
                 b.state = ids.block_state.up(b.state).unwrap_or(0);
+            }
+            strip_id(p.encode())
+        }
+        (State::Play, cb::ADD_TRANSIENT_BLOCK) => {
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::AddTransientBlock(b) = &mut p {
+                b.state = ids.block_state.up(b.state).unwrap_or(0);
+            }
+            strip_id(p.encode())
+        }
+        (State::Play, cb::BLOCK_EVENT) => {
+            let mut p = decode_play(ids, id, payload)?;
+            if let play::Clientbound::BlockEvent(e) = &mut p {
+                e.block = ids.block.up(e.block).unwrap_or(0);
             }
             strip_id(p.encode())
         }
@@ -190,98 +423,295 @@ pub fn clientbound(
             }
             strip_id(p.encode())
         }
-        (State::Play, cb::SET_ENTITY_DATA) if session.version.at_most(ServerVersion::V1_21_11) => {
-            let mut p = decode_play(ids, id, payload)?;
+        (State::Play, cb::SET_ENTITY_DATA) if session.version.at_most(ServerVersion::V26_3) => {
+            let mut p = {
+                let _legacy = session.legacy_item_context();
+                decode_play(ids, id, payload)?
+            };
             if let play::Clientbound::SetEntityData(d) = &mut p {
-                // 1.21.4's layout first (its indexes become 1.21.5's); then 1.21.8's: the 1.21.10 steps below
-                // expect 1.21.10's indexes.
-                if session.version.at_most(ServerVersion::V1_21_4) {
-                    v1_21_4::entity_data(session, d);
+                if session.version.at_most(ServerVersion::V1_21_11) {
+                    if session.version.at_most(ServerVersion::V1_20_3) {
+                        v1_20_3::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_1) {
+                        v1_21_1::boats::metadata(session, d);
+                        v1_21_1::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_3) {
+                        v1_21_3::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_4) {
+                        v1_21_4::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_5) {
+                        v1_21_5::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_8) {
+                        v1_21_8::entity_data(session, d);
+                    }
+                    if session.version.at_most(ServerVersion::V1_21_10) {
+                        v1_21_10::entity_data(session, d);
+                    }
+                    v1_21_11::entity_data(session, d);
                 }
-                if session.version.at_most(ServerVersion::V1_21_8) {
-                    v1_21_8::entity_data(session, d);
-                }
-                if session.version.at_most(ServerVersion::V1_21_10) {
-                    v1_21_10::entity_data(session, d);
-                }
-                v1_21_11::entity_data(session, d);
+                // 26.4 moved ZombieVillager's converting, villager data and
+                // finalized entries from 19/20/21 to 20/21/22.
+                v26_3::entity_data(session, d);
             }
             strip_id(p.encode())
         }
         (
             State::Play,
-            cb::SET_ENTITY_DATA
-            | cb::CONTAINER_SET_CONTENT
+            cb::CONTAINER_SET_CONTENT
             | cb::CONTAINER_SET_SLOT
             | cb::SET_CURSOR_ITEM
-            | cb::SET_PLAYER_INVENTORY
+            | cb::SET_PLAYER_INVENTORY,
+        ) => {
+            let _legacy = session.legacy_item_context();
+            redecode(ids, id, payload)?
+        }
+        (
+            State::Play,
+            cb::SET_ENTITY_DATA
             | cb::SET_EQUIPMENT
             | cb::MERCHANT_OFFERS
             | cb::SOUND
             | cb::SOUND_ENTITY
             | cb::RECIPE_BOOK_ADD
-            | cb::PLACE_GHOST_RECIPE,
+            | cb::PLACE_GHOST_RECIPE
+            // Property sets, inputs and displays carry item ids in the
+            // server's numbering (the <=1.21.1 form has its own arm above).
+            | cb::UPDATE_RECIPES
+            | cb::COMMANDS
+            | cb::AWARD_STATS,
         ) => redecode(ids, id, payload)?,
-        _ => return Ok(Some((id, before))),
+        _ => return Ok(Some((id, before.or(normalized_text)))),
     };
     Ok(Some((id, Some(out))))
 }
 
-/// Pinned entity type ids the translation looks for.
-pub(super) mod packet_ids_entity {
-    /// `minecraft:falling_block` in 26.3.
-    pub const FALLING_BLOCK: i32 = 52;
-}
+pub(super) use super::pinned_ids::entity_type as packet_ids_entity;
 
 /// A serverbound packet with Horizon's `id`, as the older server numbers and lays it out: its id there and
-/// the payload. `None`: nothing is sent.
-pub fn serverbound(
+/// the payload, borrowed when its bytes are unchanged. `None`: nothing is sent.
+pub fn serverbound<'a>(
     session: &Session,
     state: State,
     id: i32,
-    payload: &[u8],
-) -> Result<Option<(i32, Vec<u8>)>> {
-    let renumbered = |id: i32, payload: Vec<u8>| {
+    payload: &'a [u8],
+) -> Result<Option<(i32, Cow<'a, [u8]>)>> {
+    let renumbered = |payload: Cow<'a, [u8]>| {
         Ok(session
             .version
             .serverbound_id(state, id)
             .map(|mapped| (mapped, payload)))
     };
-    let Some(ids) = session.version.ids() else {
-        return renumbered(id, payload.to_vec());
-    };
+    let translated = |body| renumbered(Cow::Owned(body));
     use packet_ids::play::serverbound as sb;
-    match (state, id) {
-        // 26.3 also states where the client was teleported to; 26.2 only the teleport's id.
-        (State::Play, sb::ACCEPT_TELEPORTATION) => {
-            let mut r = Reader::new(payload);
-            let mut w = Writer::new();
-            w.varint(r.varint()?);
-            renumbered(id, w.data)
+    // 26.4 differs only in the game rule packet.
+    if session.version == ServerVersion::V26_4 {
+        return if (state, id) == (State::Play, sb::SET_GAME_RULE) {
+            translated(v26_4::game_rule_down(payload)?)
+        } else {
+            renumbered(Cow::Borrowed(payload))
+        };
+    }
+    let Some(ids) = session.version.ids() else {
+        return renumbered(Cow::Borrowed(payload));
+    };
+    if session.version.at_most(ServerVersion::V1_20_2) {
+        if matches!(
+            (state, id),
+            (
+                State::Configuration,
+                packet_ids::configuration::serverbound::RESOURCE_PACK
+            ) | (State::Play, sb::RESOURCE_PACK)
+        ) {
+            return v1_20_2::resource_status(session, payload)?.map_or(Ok(None), translated);
         }
-        // 26.3 inserted CHANGE_DESTROY_DIRECTION at 1; 26.2 has no such action.
-        (State::Play, sb::PLAYER_ACTION) => {
+        if (state, id) == (State::Play, sb::SET_JIGSAW_BLOCK) {
+            return translated(v1_20_2::jigsaw(payload)?);
+        }
+    }
+    match (state, id) {
+        // 26.4.1 names the rule by registry id; every older release by identifier.
+        (State::Play, sb::SET_GAME_RULE) => translated(v26_4::game_rule_down(payload)?),
+        (State::Play, sb::CONTAINER_BUTTON_CLICK)
+            if session.version.at_most(ServerVersion::V1_20_3) =>
+        {
+            translated(v1_20_3::container_button(payload)?)
+        }
+        (State::Play, sb::USE_ITEM) if session.version.at_most(ServerVersion::V1_20_6) => {
+            translated(v1_20_5::use_item(payload)?)
+        }
+        (State::Play, sb::USE_ITEM_ON) if session.version.at_most(ServerVersion::V1_21_1) => {
+            translated(v1_21_1::use_item_on(payload)?)
+        }
+        (State::Configuration, packet_ids::configuration::serverbound::CLIENT_INFORMATION)
+        | (State::Play, sb::CLIENT_INFORMATION)
+            if session.version.at_most(ServerVersion::V1_21_1) =>
+        {
+            translated(v1_21_1::client_information(payload)?)
+        }
+        (State::Play, sb::PLACE_RECIPE | sb::RECIPE_BOOK_SEEN_RECIPE)
+            if session.version.at_most(ServerVersion::V1_21_1) =>
+        {
+            match v1_21_1::recipes::serverbound(session, id, payload)? {
+                Some(body) => translated(body),
+                None => Ok(None),
+            }
+        }
+        (
+            State::Play,
+            sb::MOVE_PLAYER_POS
+            | sb::MOVE_PLAYER_POS_ROT
+            | sb::MOVE_PLAYER_ROT
+            | sb::MOVE_PLAYER_STATUS_ONLY,
+        ) if session.version.at_most(ServerVersion::V1_21_1) => {
+            play::Serverbound::decode(id, payload)?;
+            let mut body = payload.to_vec();
+            if let Some(flags) = body.last_mut() {
+                *flags &= 1;
+            }
+            translated(body)
+        }
+        (State::Play, sb::CONTAINER_CLOSE) if session.version.at_most(ServerVersion::V1_21_1) => {
+            let container = Reader::new(payload).varint()?;
+            let container = u8::try_from(container)
+                .map_err(|_| crate::Error::new("legacy container id out of range"))?;
+            translated(vec![container])
+        }
+        (State::Play, sb::MOVE_VEHICLE) if session.version.at_most(ServerVersion::V1_21_3) => {
+            let p = play::Serverbound::decode(id, payload)?;
+            if session.version.at_most(ServerVersion::V1_21_1)
+                && let play::Serverbound::MoveVehicle(p) = p
+            {
+                v1_21_1::boats::controlled(session, p.position, p.yaw, p.pitch);
+            }
+            renumbered(Cow::Borrowed(&payload[..payload.len() - 1]))
+        }
+        (State::Play, sb::CHAT | sb::CHAT_COMMAND_SIGNED)
+            if session.version.at_most(ServerVersion::V1_21_4) =>
+        {
+            // LastSeenMessages.Update gained its trailing checksum in 1.21.5.
+            play::Serverbound::decode(id, payload)?;
+            renumbered(Cow::Borrowed(&payload[..payload.len() - 1]))
+        }
+        (State::Play, sb::CONTAINER_CLICK) if session.version.at_most(ServerVersion::V1_21_4) => {
+            let body = v1_21_4::container_click(payload)?;
+            if session.version.at_most(ServerVersion::V1_21_1) {
+                let mut r = Reader::new(&body);
+                let container = u8::try_from(r.varint()?)
+                    .map_err(|_| crate::Error::new("legacy container id out of range"))?;
+                let mut w = Writer::new();
+                w.u8(container);
+                w.bytes(r.rest());
+                translated(w.data)
+            } else {
+                translated(body)
+            }
+        }
+        (State::Play, sb::PLAYER_COMMAND) if session.version.at_most(ServerVersion::V1_21_5) => {
+            translated(v1_21_5::player_command(payload)?)
+        }
+        (State::Play, sb::PLAYER_INPUT) if session.version.at_most(ServerVersion::V1_21_5) => {
+            v1_21_5::input(session, payload)?;
+            if session.version.at_most(ServerVersion::V1_21_1) {
+                translated(v1_21_1::serverbound_input(payload)?)
+            } else {
+                renumbered(Cow::Borrowed(payload))
+            }
+        }
+        // 26.3 also states where the client was teleported to; 26.2 only the teleport's id.
+        // 26.3 folded the confirming MovePlayerPosRot into AcceptTeleportation; older
+        // servers expect AcceptTeleportation followed by MovePlayerPosRot (1.21.3 sends
+        // MovePlayerPosRot first, then AcceptTeleportation). AcceptTeleportation carries
+        // no on-ground/horizontal-collision flags, so the synthesized move hardcodes 0;
+        // the next real move packet corrects them.
+        (State::Play, sb::ACCEPT_TELEPORTATION)
+            if session.version.at_most(ServerVersion::V26_2) =>
+        {
             let mut r = Reader::new(payload);
-            let action = r.varint()?;
-            let action = match action {
-                0 => 0,
-                1 => return Ok(None),
-                n => n - 1,
+            let teleport = r.varint()?;
+            let x = r.f64()?;
+            let y = r.f64()?;
+            let z = r.f64()?;
+            let yaw = r.f32()?;
+            let pitch = r.f32()?;
+            if r.remaining() != 0 {
+                return Err(crate::Error::new(format!(
+                    "trailing bytes in AcceptTeleportation: {}",
+                    r.remaining()
+                )));
+            }
+
+            let Some(accept_id) = session
+                .version
+                .serverbound_id(State::Play, sb::ACCEPT_TELEPORTATION)
+            else {
+                return Ok(None);
+            };
+            let mut accept_w = Writer::new();
+            accept_w.varint(teleport);
+            let accept_payload = accept_w.data;
+
+            let Some(pos_rot_id) = session
+                .version
+                .serverbound_id(State::Play, sb::MOVE_PLAYER_POS_ROT)
+            else {
+                return Ok(Some((accept_id, accept_payload.into())));
+            };
+            let mut pos_rot_w = Writer::new();
+            pos_rot_w.f64(x);
+            pos_rot_w.f64(y);
+            pos_rot_w.f64(z);
+            pos_rot_w.f32(yaw);
+            pos_rot_w.f32(pitch);
+            pos_rot_w.u8(0);
+            let pos_rot_payload = pos_rot_w.data;
+
+            if session.version == ServerVersion::V1_21_3 {
+                let mut follow = Writer::new();
+                follow.varint(accept_id);
+                follow.bytes(&accept_payload);
+                session.outgoing.lock().unwrap().push(follow.data);
+                Ok(Some((pos_rot_id, pos_rot_payload.into())))
+            } else {
+                let mut follow = Writer::new();
+                follow.varint(pos_rot_id);
+                follow.bytes(&pos_rot_payload);
+                session.outgoing.lock().unwrap().push(follow.data);
+                Ok(Some((accept_id, accept_payload.into())))
+            }
+        }
+        // 26.4 inserted CANCEL_USE_ITEM at 7, which 26.3 has no action for (its client sent nothing when
+        // pausing); 26.3 inserted CHANGE_DESTROY_DIRECTION at 1 and STAB at 8, which 26.2 has neither of.
+        (State::Play, sb::PLAYER_ACTION) if session.version.at_most(ServerVersion::V26_3) => {
+            let mut r = Reader::new(payload);
+            let action = match r.varint()? {
+                7 => return Ok(None),
+                n if n > 7 => n - 1,
+                n => n,
+            };
+            let action = if session.version.at_most(ServerVersion::V26_2) {
+                match action {
+                    0 => 0,
+                    1 | 8 => return Ok(None),
+                    n => n - 1,
+                }
+            } else {
+                action
             };
             let mut w = Writer::new();
             w.varint(action);
             w.bytes(r.rest());
-            renumbered(id, w.data)
-        }
-        // 1.21 added the head's yaw and pitch to use_item; a 1.20.6 server doesn't read them (v1_20_6).
-        (State::Play, sb::USE_ITEM) if session.version.at_most(ServerVersion::V1_20_6) => {
-            v1_20_6::use_item(session, id, payload)
+            translated(w.data)
         }
         (State::Play, sb::INTERACT) if session.version.at_most(ServerVersion::V1_21_11) => {
-            v1_21_11::interact(session, payload)
+            Ok(v1_21_11::interact(session, payload)?.map(|(id, body)| (id, body.into())))
         }
         (State::Play, sb::ATTACK) if session.version.at_most(ServerVersion::V1_21_11) => {
-            v1_21_11::attack(payload)
+            Ok(v1_21_11::attack(session, payload)?.map(|(id, body)| (id, body.into())))
         }
         // 1.21.6 names a test by a VarInt id, 26.3 by its identifier: a named test is dropped (v1_21_6).
         (State::Play, sb::TEST_INSTANCE_BLOCK_ACTION)
@@ -290,60 +720,54 @@ pub fn serverbound(
             if v1_21_6::names_test(payload)? {
                 Ok(None)
             } else {
-                renumbered(id, payload.to_vec())
+                renumbered(Cow::Borrowed(payload))
             }
         }
         // 26.1 is told the entity a spectator picked by its UUID (spectate_entity, at the same id).
         (State::Play, sb::SPECTATOR_ACTION) if session.version == ServerVersion::V26_1 => {
-            v26_1::spectate(session, payload)
+            Ok(v26_1::spectate(session, payload)?.map(|(id, body)| (id, body.into())))
         }
         // 26.3's punch took over 26.2's swing of the main hand.
-        (State::Play, sb::PUNCH) => {
+        (State::Play, sb::PUNCH) if session.version.at_most(ServerVersion::V26_2) => {
             let mut w = Writer::new();
             w.varint(0);
-            Ok(Some((swing_id(session.version), w.data)))
-        }
-        // 1.21.5 adds a checksum byte to the chat packets, their last field; 1.21.4 has none (v1_21_4).
-        (State::Play, sb::CHAT | sb::CHAT_COMMAND_SIGNED)
-            if session.version.at_most(ServerVersion::V1_21_4) =>
-        {
-            renumbered(id, v1_21_4::without_checksum(payload))
-        }
-        // 1.21.5's container clicks name hashed stacks; a 1.21.4 server reads full ones (v1_21_4).
-        (State::Play, sb::CONTAINER_CLICK) if session.version.at_most(ServerVersion::V1_21_4) => {
-            renumbered(id, v1_21_4::container_click(payload)?)
+            Ok(Some((swing_id(session.version), w.data.into())))
         }
         (State::Play, sb::SET_CREATIVE_MODE_SLOT | sb::CONTAINER_CLICK) => {
             let p = play::Serverbound::decode(id, payload)?;
             let payload = {
+                let _legacy = session.legacy_item_context();
                 let _down = ids::renumbering(ids, Way::Down);
                 strip_id(p.encode())
             };
-            renumbered(id, payload)
+            translated(payload)
         }
-        // 1.21.5 numbers player_command's actions two up (its sneak press and release came first); it reads the
-        // sneak from player_input as well, which is sent with a press or release (v1_21_5).
-        (State::Play, sb::PLAYER_COMMAND) if session.version.at_most(ServerVersion::V1_21_5) => {
-            v1_21_5::player_command(session, id, payload)
+        // 26.3 ends sign_update with the side (a VarInt); every older release reads it as a boolean right
+        // after the position, before the four lines.
+        (State::Play, sb::SIGN_UPDATE) if session.version.at_most(ServerVersion::V26_2) => {
+            translated(sign_update(payload)?)
         }
-        // 1.21.1 reads the movement flags as an on-ground boolean, and its steering as floats (v1_21_1).
-        (
-            State::Play,
-            sb::MOVE_PLAYER_POS
-            | sb::MOVE_PLAYER_POS_ROT
-            | sb::MOVE_PLAYER_ROT
-            | sb::MOVE_PLAYER_STATUS_ONLY,
-        ) if session.version.at_most(ServerVersion::V1_21_1) => {
-            v1_21_1::movement(session, id, payload)
-        }
-        (State::Play, sb::PLAYER_INPUT) if session.version.at_most(ServerVersion::V1_21_1) => {
-            v1_21_1::player_input(session, id, payload)
-        }
-        (State::Play, sb::PLAYER_INPUT) if session.version.at_most(ServerVersion::V1_21_5) => {
-            v1_21_5::player_input(session, id, payload)
-        }
-        _ => renumbered(id, payload.to_vec()),
+        _ => renumbered(Cow::Borrowed(payload)),
     }
+}
+
+/// A sign_update payload as the older releases read it: position, side, four lines. 26.3 sends the side after
+/// the lines as a VarInt, which for 0 and 1 is one byte equal to the boolean.
+fn sign_update(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let pos = r.i64()?;
+    let mut lines = Vec::with_capacity(4);
+    for _ in 0..4 {
+        lines.push(r.string(384)?);
+    }
+    let front = r.varint()? == 1;
+    let mut w = Writer::new();
+    w.i64(pos);
+    w.bool(front);
+    for line in &lines {
+        w.string(line);
+    }
+    Ok(w.data)
 }
 
 /// 26.2's serverbound `swing` (play), which 26.3 replaced with `punch`.
@@ -351,7 +775,19 @@ const V26_2_SWING: i32 = 63;
 
 /// The id an older `version` numbers its serverbound `swing` (play) by.
 pub(super) fn swing_id(version: ServerVersion) -> i32 {
-    if version.at_most(ServerVersion::V1_21_11) {
+    if version.at_most(ServerVersion::V1_20_2) {
+        50
+    } else if version.at_most(ServerVersion::V1_20_3) {
+        51
+    } else if version.at_most(ServerVersion::V1_21_1) {
+        54 // Vanilla 1.21/1.21.1, before bundle selection and client tick-end.
+    } else if version.at_most(ServerVersion::V1_21_3) {
+        56 // Vanilla 1.21.2/1.21.3, before block/entity picking and player_loaded.
+    } else if version.at_most(ServerVersion::V1_21_4) {
+        58 // Vanilla 1.21.4, before the two 1.21.5 test-block packets.
+    } else if version.at_most(ServerVersion::V1_21_5) {
+        59 // Vanilla 1.21.5's swing, before change_game_mode shifted the later ids.
+    } else if version.at_most(ServerVersion::V1_21_11) {
         v1_21_11::SWING
     } else {
         V26_2_SWING
@@ -370,6 +806,72 @@ fn redecode(ids: &'static Ids, id: i32, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(strip_id(p.encode()))
 }
 
+/// 26.3's explode (the layout every older release's steps end in, 26.2's with its
+/// trailing flag appended) as 26.4's: the knockback goes to the local player as an
+/// AddEntityMotionPacket queued behind this one, and a blast whose sound does not
+/// play carries no sound.
+pub(super) fn explode_from_26_3(session: &Session, payload: &[u8]) -> Result<Vec<u8>> {
+    let (center, radius, block_count, knockback, particle, sound, block_particles, play_sound) = {
+        let _up = ids::renumbering(session.version.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(payload);
+        let center = Vec3d::read(&mut r)?;
+        let radius = r.f32()?;
+        let block_count = r.i32()?;
+        let knockback = <Opt<Vec3d>>::read(&mut r)?;
+        let particle = crate::entity_data::Particle::read(&mut r)?;
+        let sound = play::SoundHolder::read(&mut r)?;
+        let n = r.varint()?;
+        let mut block_particles = Vec::new();
+        for _ in 0..n {
+            block_particles.push(play::ExplosionParticle {
+                particle: crate::entity_data::Particle::read(&mut r)?,
+                scaling: r.f32()?,
+                speed: r.f32()?,
+                weight: r.varint()?,
+            });
+        }
+        let play_sound = r.bool()?;
+        (
+            center,
+            radius,
+            block_count,
+            knockback,
+            particle,
+            sound,
+            block_particles,
+            play_sound,
+        )
+    };
+    if let Some(push) = knockback {
+        queue_explosion_push(session, push);
+    }
+    let packet = play::Clientbound::Explode(play::Explode {
+        center,
+        radius,
+        block_count,
+        particle: Some(particle),
+        sound: play_sound.then_some(sound),
+        block_particles,
+    });
+    Ok(strip_id(packet.encode()))
+}
+
+/// An older blast's push to the local player, as 26.4 sends it (queued behind the
+/// explode packet itself, which the older client applied it with).
+pub(super) fn queue_explosion_push(session: &Session, push: [f64; 3]) {
+    let Some((player, _)) = *session.local_player.lock().unwrap() else {
+        return;
+    };
+    let packet = play::Clientbound::AddEntityMotion(play::AddEntityMotion {
+        id: player,
+        impulse: push,
+    });
+    session.incoming.lock().unwrap().push_back((
+        packet_ids::play::clientbound::ADD_ENTITY_MOTION,
+        strip_id(packet.encode()),
+    ));
+}
+
 fn strip_id(body: Vec<u8>) -> Vec<u8> {
     let mut r = Reader::new(&body);
     match r.varint() {
@@ -378,41 +880,139 @@ fn strip_id(body: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Before 1.21 these registries were static. Keep their old ids and provide the names the native
+/// client resolves through RegistryData, without pretending to synchronize newer custom definitions.
+fn legacy_registries(session: &Session) -> Vec<Vec<u8>> {
+    let version = session.version;
+    use super::client_session::{CAT_VARIANTS_1_20_5, FROG_VARIANTS_1_20_5};
+    use super::v1_20_6_ids::{ENCHANTMENT_NAMES, PAINTING_VARIANT_NAMES};
+    let mut tables: Vec<(&str, &[&str])> = Vec::new();
+    if version.at_most(ServerVersion::V1_20_3) {
+        use super::v1_20_3_ids as old;
+        tables.extend([
+            ("minecraft:enchantment", old::ENCHANTMENT_NAMES),
+            ("minecraft:painting_variant", old::PAINTING_VARIANT_NAMES),
+            ("minecraft:banner_pattern", old::BANNER_PATTERN_NAMES),
+            ("minecraft:wolf_variant", &["minecraft:pale"]),
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
+        ]);
+    } else if version.at_most(ServerVersion::V1_20_6) {
+        tables.extend([
+            ("minecraft:enchantment", ENCHANTMENT_NAMES),
+            ("minecraft:painting_variant", PAINTING_VARIANT_NAMES),
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
+        ]);
+    } else if version.at_most(ServerVersion::V1_21_4) {
+        // Cats and frogs are built in until 1.21.4 (data-driven from 1.21.5, when the
+        // server syncs them): without synthesis the pinned client registers them in
+        // alphabetical order and every wire id names the wrong variant.
+        tables.extend([
+            ("minecraft:cat_variant", CAT_VARIANTS_1_20_5),
+            ("minecraft:frog_variant", FROG_VARIANTS_1_20_5),
+        ]);
+    }
+    if version.at_most(ServerVersion::V1_21_1) {
+        tables.push(("minecraft:instrument", super::v1_20_3_ids::INSTRUMENT_NAMES));
+    }
+    tables
+        .into_iter()
+        .map(|(registry, names)| {
+            let mut w = Writer::new();
+            let data = configuration::RegistryData {
+                registry: registry.into(),
+                entries: names
+                    .iter()
+                    .map(|name| configuration::RegistryEntry {
+                        id: (*name).into(),
+                        data: None,
+                    })
+                    .collect(),
+            };
+            if version.at_most(ServerVersion::V1_20_3) {
+                super::legacy::remember(session, &data);
+            }
+            configuration::RegistryData::write(&data, &mut w);
+            w.data
+        })
+        .collect()
+}
+
 fn tags(ids: &Ids, registries: &mut [configuration::RegistryTags]) {
     for registry in registries {
         let remap = ids.by_registry(&registry.registry);
         for tag in &mut registry.tags {
-            tag.ids = tag.ids.iter().filter_map(|&id| remap.up(id)).collect();
+            let mut mapped = Vec::new();
+            for &id in &tag.ids {
+                if ids.quirks.components_before_1_21_2
+                    && registry.registry == "minecraft:entity_type"
+                    && matches!(
+                        remap.up(id),
+                        Some(packet_ids_entity::OAK_BOAT | packet_ids_entity::OAK_CHEST_BOAT)
+                    )
+                {
+                    mapped.extend(if remap.up(id) == Some(packet_ids_entity::OAK_BOAT) {
+                        v1_21_1::boats::TYPES
+                    } else {
+                        v1_21_1::boats::CHEST_TYPES
+                    });
+                } else if let Some(id) = remap.up(id) {
+                    mapped.push(id);
+                }
+            }
+            tag.ids = mapped;
         }
     }
 }
 
-/// 26.2's CommonPlayerSpawnInfo, read into Horizon's: the game types went from bytes (-1 for no previous
-/// one) to VarInts (an optional one as id + 1).
-pub(super) fn spawn_info(r: &mut Reader) -> Result<play::SpawnInfo> {
-    let dimension_type = r.varint()?;
+/// An older server's CommonPlayerSpawnInfo, read into the pinned one, and the hashed biome seed it
+/// carried (26.4 dropped it and `isDebug`). Through 26.2 the game types were bytes, -1 for no previous
+/// one; 26.3 sends VarInts, the optional one as id + 1, as 26.4 does.
+pub(super) fn spawn_info(r: &mut Reader, version: ServerVersion) -> Result<(play::SpawnInfo, i64)> {
+    let dimension_type = if version.at_most(ServerVersion::V1_20_3) {
+        let name = r.string(32767)?;
+        ids::legacy_registry_id("minecraft:dimension_type", &name)
+            .ok_or_else(|| crate::Error::new("unknown legacy dimension type"))?
+    } else {
+        r.varint()?
+    };
     let dimension = r.string(32767)?;
     let seed = r.i64()?;
-    let game_type = i32::from(r.i8()?);
-    let previous = r.i8()?;
-    let debug = r.bool()?;
+    let (game_type, previous_game_type) = if version.at_most(ServerVersion::V26_2) {
+        let game_type = i32::from(r.i8()?);
+        let previous = r.i8()?;
+        (game_type, (previous >= 0).then_some(i32::from(previous)))
+    } else {
+        (r.varint()?, crate::buf::OptVarInt::read(r)?)
+    };
+    let _debug = r.bool()?;
     let flat = r.bool()?;
     let last_death = <crate::buf::Opt<play::GlobalPos>>::read(r)?;
-    Ok(play::SpawnInfo {
+    let portal_cooldown = r.varint()?;
+    let sea_level = if version.at_most(ServerVersion::V1_21_1) {
+        match dimension.as_str() {
+            "minecraft:the_nether" => 32,
+            "minecraft:the_end" => 0,
+            _ => 63,
+        }
+    } else {
+        r.varint()?
+    };
+    let spawn = play::SpawnInfo {
         dimension_type,
         dimension,
-        seed,
         game_type,
-        previous_game_type: (previous >= 0).then_some(i32::from(previous)),
-        debug,
+        previous_game_type,
         flat,
         last_death,
-        portal_cooldown: r.varint()?,
-        sea_level: r.varint()?,
-    })
+        portal_cooldown,
+        sea_level,
+    };
+    Ok((spawn, seed))
 }
 
-fn login(payload: &[u8]) -> Result<Vec<u8>> {
+fn login(session: &Session, payload: &[u8], version: ServerVersion) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let mut w = Writer::new();
     w.i32(r.i32()?);
@@ -428,23 +1028,33 @@ fn login(payload: &[u8]) -> Result<Vec<u8>> {
     for _ in 0..3 {
         w.bool(r.bool()?);
     }
-    play::SpawnInfo::write(&spawn_info(&mut r)?, &mut w);
+    let (spawn, seed) = spawn_info(&mut r, version)?;
+    session.set_biome_seed(seed);
+    play::SpawnInfo::write(&spawn, &mut w);
     w.bytes(r.rest());
+    // Before 1.20.5 this arrived later in ServerData, after the initial play login.
+    if version.at_most(ServerVersion::V1_20_3) {
+        w.bool(false);
+    }
     Ok(w.data)
 }
 
-fn respawn(payload: &[u8]) -> Result<Vec<u8>> {
+fn respawn(session: &Session, payload: &[u8], version: ServerVersion) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let mut w = Writer::new();
-    play::SpawnInfo::write(&spawn_info(&mut r)?, &mut w);
+    let (spawn, seed) = spawn_info(&mut r, version)?;
+    session.set_biome_seed(seed);
+    play::SpawnInfo::write(&spawn, &mut w);
     w.bytes(r.rest());
     Ok(w.data)
 }
 
 /// The column's sections with their block states renumbered and packed for the pinned palette width (a
 /// section on the older global palette uses fewer bits per entry), and its light masks as 26.3 sends them.
-/// Biomes are the server's own registry and stay as they are.
-pub(super) fn chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
+/// Biomes are the server's own registry and stay as they are: a biome per quart cell, which the client
+/// zooms with [`Session::biome_seed`] (26.4's sections hold a biome per block, zoomed by the server), so
+/// the column reads back with [`crate::chunk::ChunkData::noise_sections`].
+pub(super) fn chunk(session: &Session, ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let x = r.i32()?;
     let z = r.i32()?;
@@ -454,17 +1064,22 @@ pub(super) fn chunk(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
     // A block entity type the pinned version dropped (26.1's bed) goes; the block still draws.
     block_entities.retain_mut(|b| match ids.block_entity_type.up(b.kind) {
         Some(kind) => {
+            v1_20_3::upgrade_block_entity(session, b.kind, &mut b.tag);
             b.kind = kind;
             true
         }
         None => false,
     });
-    let light = light(&mut r)?;
+    let light = if session.version.at_most(ServerVersion::V26_2) {
+        light(&mut r)?
+    } else {
+        crate::chunk::LightData::read(&mut r)?
+    };
     let (old_bits, new_bits) = ids.state_bits();
     let mut sections = Reader::new(&buffer);
     let mut out = Vec::new();
     while sections.remaining() > 0 {
-        let mut s = Section::read(&mut sections, old_bits, 0)?;
+        let mut s = Section::read_noise(&mut sections, old_bits, 0)?;
         s.states = renumber_states(ids, &s.states, new_bits);
         out.push(s);
     }
@@ -509,11 +1124,15 @@ fn light(r: &mut Reader) -> Result<crate::chunk::LightData> {
     })
 }
 
-pub(super) fn light_update(payload: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn light_update(session: &Session, payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let x = r.varint()?;
     let z = r.varint()?;
-    let light = light(&mut r)?;
+    let light = if session.version.at_most(ServerVersion::V26_2) {
+        light(&mut r)?
+    } else {
+        crate::chunk::LightData::read(&mut r)?
+    };
     let mut w = Writer::new();
     play::LightUpdate::write(&play::LightUpdate { x, z, light }, &mut w);
     Ok(w.data)
@@ -534,8 +1153,10 @@ fn renumber_states(ids: &Ids, states: &Paletted, new_bits: u8) -> Paletted {
 }
 
 /// 26.2 keeps an advancement's tab position in its display (two floats after the background); 26.3 sends
-/// it after the whole advancement, displayed or not. What follows the added advancements is unchanged.
-fn advancements(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
+/// it after the whole advancement, displayed or not. `position_in_display` is true only through 26.2: a 26.3
+/// packet already has the pinned field order and needs just its icon's registry ids and component layouts
+/// brought forward. What follows the added advancements is unchanged.
+fn advancements(ids: &'static Ids, payload: &[u8], position_in_display: bool) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
     let mut w = Writer::new();
     w.bool(r.bool()?);
@@ -558,6 +1179,9 @@ fn advancements(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
                 let _up = ids::renumbering(ids, Way::Up);
                 crate::item::Template::read(&mut r)?
             };
+            // The read above normalized the icon to pinned item and component ids. Writing it while the
+            // older-server guard is still active would renumber those ids a second time; in 26.4 the
+            // component insertion at 45 shifts every later component (banner_patterns is 75, not 26.3's 74).
             crate::item::Template::write(&icon, &mut w);
             w.varint(r.varint()?);
             let flags = r.i32()?;
@@ -565,7 +1189,9 @@ fn advancements(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
             if flags & 1 != 0 {
                 w.string(&r.string(32767)?);
             }
-            position = (r.f32()?, r.f32()?);
+            if position_in_display {
+                position = (r.f32()?, r.f32()?);
+            }
         }
         let groups = r.count(r.remaining())?;
         w.varint(groups as i32);
@@ -577,8 +1203,13 @@ fn advancements(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
             }
         }
         w.bool(r.bool()?);
-        w.f32(position.0);
-        w.f32(position.1);
+        if position_in_display {
+            w.f32(position.0);
+            w.f32(position.1);
+        } else {
+            w.f32(r.f32()?);
+            w.f32(r.f32()?);
+        }
     }
     w.bytes(r.rest());
     Ok(w.data)
@@ -659,6 +1290,52 @@ pub(super) fn position_sync(payload: &[u8]) -> Result<Vec<u8>> {
             path: play::PositionPath::Linear(position),
             yaw,
             pitch,
+            head_yaw: yaw,
+            on_ground,
+        },
+        &mut w,
+    );
+    Ok(w.data)
+}
+
+/// 26.4's stepped VecDelta starts with `startImmediately` (true cancels the interpolation under way); 26.3's
+/// has no flag and always queues the steps after it, which is false.
+pub(super) fn stepped_move_from_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    r.varint()?;
+    let steps = r.varint()? as u32 >> 1;
+    let mut w = Writer::new();
+    w.bytes(&payload[..r.position()]);
+    if steps > 0 {
+        w.bool(false);
+    }
+    w.bytes(&payload[r.position()..]);
+    Ok(w.data)
+}
+
+/// 26.3's position sync: a path whose steps end without 26.4's `startImmediately` (false, as for a move),
+/// and no head yaw, which takes the body's as the 26.2 one does.
+pub(super) fn position_sync_from_26_3(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let id = r.varint()?;
+    let path = match r.varint()? {
+        1 => play::PositionPath::Stepped(
+            r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+            false,
+        ),
+        _ => play::PositionPath::Linear(Vec3d::read(&mut r)?),
+    };
+    let yaw = r.f32()?;
+    let pitch = r.f32()?;
+    let on_ground = r.bool()?;
+    let mut w = Writer::new();
+    play::EntityPositionSync::write(
+        &play::EntityPositionSync {
+            id,
+            path,
+            yaw,
+            pitch,
+            head_yaw: yaw,
             on_ground,
         },
         &mut w,
@@ -705,11 +1382,7 @@ pub(crate) mod v1_21_10 {
     // `mount_screen_open` (the id tables pair them): only entity data needs a step.
     use crate::entity_data::{Value, serializer};
 
-    /// Entity types (26.3 ids) whose entity data 1.21.11 changed.
-    pub(crate) const BEE: i32 = 11;
-    pub(crate) const WOLF: i32 = 152;
-    pub(crate) const MANNEQUIN: i32 = 84;
-    pub(crate) const PLAYER: i32 = 159;
+    pub(crate) use crate::adapter::pinned_ids::entity_type::{BEE, MANNEQUIN, PLAYER, WOLF};
 
     /// 1.21.11 made the bee's and the wolf's anger end a LONG (an INT before) and an avatar's main arm a
     /// HUMANOID_ARM (a BYTE before, with the same 0 left, 1 right). Indexes as 1.21.10 numbers them.
@@ -763,17 +1436,26 @@ pub(crate) mod v1_21_10 {
 /// 1.21.11 to 26.1.
 pub(crate) mod v1_21_11 {
     use super::*;
+    use crate::adapter::pinned_ids::entity_type as entity;
 
     /// 1.21.11's serverbound `swing` and `interact` (play).
     pub const SWING: i32 = 60;
+    #[cfg(test)]
     const INTERACT: i32 = 25;
 
     /// Entity types (26.3 ids) whose class extends AgeableMob: 26.1 added a second boolean to it, after the
     /// baby flag (16), so their later entity data entries moved up one. Read off 26.1.2's EntityType
     /// registrations and class hierarchy.
+    #[rustfmt::skip]
     pub(crate) const AGEABLE: [i32; 39] = [
-        4, 7, 11, 19, 20, 21, 26, 30, 36, 37, 55, 56, 59, 62, 63, 65, 67, 79, 87, 88, 89, 92, 97,
-        99, 101, 105, 111, 114, 119, 122, 130, 132, 138, 141, 143, 145, 152, 155, 156,
+        entity::ARMADILLO, entity::AXOLOTL, entity::BEE, entity::CAMEL, entity::CAMEL_HUSK,
+        entity::CAT, entity::CHICKEN, entity::COW, entity::DOLPHIN, entity::DONKEY, entity::FOX,
+        entity::FROG, entity::HAPPY_GHAST, entity::GLOW_SQUID, entity::GOAT, entity::HOGLIN,
+        entity::HORSE, entity::LLAMA, entity::MOOSHROOM, entity::MULE, entity::NAUTILUS,
+        entity::OCELOT, entity::PANDA, entity::PARROT, entity::PIG, entity::POLAR_BEAR,
+        entity::RABBIT, entity::SHEEP, entity::SKELETON_HORSE, entity::SNIFFER, entity::SQUID,
+        entity::STRIDER, entity::TRADER_LLAMA, entity::TURTLE, entity::VILLAGER,
+        entity::WANDERING_TRADER, entity::WOLF, entity::ZOMBIE_HORSE, entity::ZOMBIE_NAUTILUS,
     ];
 
     /// 1.21.11's packet in 26.1's layout; `None` when it is laid out alike. Ids stay the server's.
@@ -802,7 +1484,11 @@ pub(crate) mod v1_21_11 {
                 let n = r.count(r.remaining())?;
                 let mut kinds = session.kinds.lock().unwrap();
                 for _ in 0..n {
-                    kinds.remove(&r.varint()?);
+                    let entity = r.varint()?;
+                    kinds.remove(&entity);
+                    session.minecart_display.lock().unwrap().remove(&entity);
+                    session.legacy_boats.lock().unwrap().remove(&entity);
+                    session.legacy_metadata.lock().unwrap().forget(entity);
                 }
                 None
             }
@@ -881,9 +1567,27 @@ pub(crate) mod v1_21_11 {
     /// Entity data of an AgeableMob moves past the entry 26.1 inserted after the baby flag.
     pub fn entity_data(session: &Session, data: &mut play::SetEntityData) {
         let kind = session.kinds.lock().unwrap().get(&data.id).copied();
+        // Slime and magma cube became AgeableMobs in 26.1: baby at 16, age lock at 17,
+        // their size from 16 to 18 (the mirror of the down step).
+        if kind.is_some_and(|k| matches!(k, entity::SLIME | entity::MAGMA_CUBE))
+            && data.values.iter().any(|(index, _, _)| *index == 16)
+        {
+            use crate::entity_data::{Value, serializer};
+            for (index, _, _) in &mut data.values {
+                if *index == 16 {
+                    *index = 18;
+                }
+            }
+            data.values
+                .push((16, serializer::BOOLEAN, Value::Bool(false)));
+            data.values
+                .push((17, serializer::BOOLEAN, Value::Bool(false)));
+            return;
+        }
         if kind.is_some_and(|k| AGEABLE.contains(&k)) {
             for (index, _, _) in &mut data.values {
-                if *index >= 17 {
+                // 0xFF is the end of the list: an index the shift would make it stays put.
+                if (17..0xFE).contains(index) {
                     *index += 1;
                 }
             }
@@ -893,6 +1597,12 @@ pub(crate) mod v1_21_11 {
     /// Horizon's interact (entity, hand, where on it, sneaking) is 1.21.11's INTERACT_AT (action 2: the
     /// point as floats, then the hand), followed as vanilla 1.21.11 did by INTERACT (action 0: the hand).
     pub fn interact(session: &Session, payload: &[u8]) -> Result<Option<(i32, Vec<u8>)>> {
+        let Some(interact) = session
+            .version
+            .serverbound_id(State::Play, packet_ids::play::serverbound::INTERACT)
+        else {
+            return Ok(None);
+        };
         let mut r = Reader::new(payload);
         let entity = r.varint()?;
         let hand = r.varint()?;
@@ -905,29 +1615,100 @@ pub(crate) mod v1_21_11 {
         first.varint(hand);
         first.bool(sneaking);
         let mut then = Writer::new();
-        then.varint(INTERACT);
+        then.varint(interact);
         then.varint(entity);
         then.varint(0);
         then.varint(hand);
         then.bool(sneaking);
         session.outgoing.lock().unwrap().push(then.data);
-        Ok(Some((INTERACT, first.data)))
+        Ok(Some((interact, first.data)))
     }
 
     /// 26.1's attack is 1.21.11's interact with action 1 (ATTACK).
-    pub fn attack(payload: &[u8]) -> Result<Option<(i32, Vec<u8>)>> {
+    pub fn attack(session: &Session, payload: &[u8]) -> Result<Option<(i32, Vec<u8>)>> {
+        let Some(interact) = session
+            .version
+            .serverbound_id(State::Play, packet_ids::play::serverbound::INTERACT)
+        else {
+            return Ok(None);
+        };
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
         w.varint(r.varint()?);
         w.varint(1);
         w.bool(false);
-        Ok(Some((INTERACT, w.data)))
+        Ok(Some((interact, w.data)))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        /// A 1.21.4 server's recipe-book update names items in its own
+        /// numbering: after the translate step the property set and the
+        /// stonecutter display carry the pinned ids.
+        #[test]
+        fn a_1_21_4_recipe_update_takes_pinned_item_ids() {
+            use crate::packets::recipes::{HolderSet, SlotDisplay, UpdateRecipes};
+            // 1.21.4's own bytes: diamond is 836 there (1035 pinned), and its
+            // slot display type for a bare item is 2 (4 pinned).
+            let mut w = Writer::new();
+            w.varint(1);
+            w.string("minecraft:furnace_input");
+            w.varint(1);
+            w.varint(836);
+            w.varint(1);
+            w.varint(2); // holder set: one item
+            w.varint(836);
+            w.varint(2); // slot display: item
+            w.varint(836);
+            let session = Session::new(ServerVersion::V1_21_4);
+            let id = packet_ids::play::clientbound::UPDATE_RECIPES;
+            let out = crate::adapter::translate::clientbound(&session, State::Play, id, &w.data)
+                .unwrap()
+                .expect("the recipe update is renumbered")
+                .1
+                .expect("rewritten");
+            let update = UpdateRecipes::read(&mut Reader::new(&out)).unwrap();
+            assert_eq!(update.properties[0].1, [1035]);
+            assert_eq!(update.stonecutter[0].0, HolderSet::Items(vec![1035]));
+            assert_eq!(update.stonecutter[0].1, SlotDisplay::Item(1035));
+        }
+
+        #[test]
+        fn a_slimes_size_moves_to_18_with_its_new_flags() {
+            use crate::entity_data::{Value, serializer};
+            let session = Session::new(ServerVersion::V1_21_11);
+            for (id, kind) in [(1, entity::SLIME), (2, entity::MAGMA_CUBE)] {
+                session.kinds.lock().unwrap().insert(id, kind);
+                let mut p = play::SetEntityData {
+                    id,
+                    values: vec![(16, serializer::INT, Value::Int(4))],
+                };
+                entity_data(&session, &mut p);
+                assert!(
+                    p.values.contains(&(18, serializer::INT, Value::Int(4))),
+                    "{kind:?} size"
+                );
+                assert!(
+                    p.values
+                        .contains(&(16, serializer::BOOLEAN, Value::Bool(false))),
+                    "{kind:?} flag at 16"
+                );
+                assert!(
+                    p.values
+                        .contains(&(17, serializer::BOOLEAN, Value::Bool(false))),
+                    "{kind:?} flag at 17"
+                );
+                // A partial update without the size leaves the flags alone.
+                let mut partial = play::SetEntityData {
+                    id,
+                    values: vec![(0, serializer::BYTE, Value::Byte(0))],
+                };
+                entity_data(&session, &mut partial);
+                assert_eq!(partial.values.len(), 1, "{kind:?} partial");
+            }
+        }
         #[test]
         fn a_1_21_11_time_becomes_the_overworld_clock() {
             let mut w = Writer::new();
@@ -984,7 +1765,11 @@ pub(crate) mod v26_1 {
                 body.extend_from_slice(&[0; 16]);
                 Some(body)
             }
-            (State::Play, cb::LOGIN) => Some(login(payload)?),
+            (State::Play, cb::LOGIN) => Some(login(
+                payload,
+                session.version,
+                session.login_requires_authentication(),
+            )?),
             (State::Play, cb::SET_PLAYER_TEAM) => Some(team(payload)?),
             (State::Play, cb::ADD_ENTITY) => {
                 let mut r = Reader::new(payload);
@@ -1006,9 +1791,8 @@ pub(crate) mod v26_1 {
         })
     }
 
-    /// 26.2 tells the client whether the server checks accounts (after the spawn info); 26.1 doesn't, so
-    /// it reads as an offline server's.
-    fn login(payload: &[u8]) -> Result<Vec<u8>> {
+    /// Before 26.2 the encryption request tells the client whether the server checks accounts.
+    fn login(payload: &[u8], version: ServerVersion, authenticates: bool) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         r.i32()?;
         r.bool()?;
@@ -1022,10 +1806,10 @@ pub(crate) mod v26_1 {
         for _ in 0..3 {
             r.bool()?;
         }
-        super::spawn_info(&mut r)?;
+        super::spawn_info(&mut r, version)?;
         let at = r.position();
         let mut body = payload[..at].to_vec();
-        body.push(0);
+        body.push(u8::from(authenticates));
         body.extend_from_slice(&payload[at..]);
         Ok(body)
     }
@@ -1088,13 +1872,13 @@ pub(crate) mod v26_1 {
             let mut w = Writer::new();
             w.string("red");
             w.i8(0);
-            w.nbt(&horizon_world::nbt::Tag::String("Red".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("Red".into()));
             w.i8(3);
             w.varint(1);
             w.varint(2);
             w.varint(12); // RED
-            w.nbt(&horizon_world::nbt::Tag::String("[".into()));
-            w.nbt(&horizon_world::nbt::Tag::String("]".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("[".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("]".into()));
             w.varint(1);
             w.string("Steve");
             let body = team(&w.data).unwrap();
@@ -1108,7 +1892,7 @@ pub(crate) mod v26_1 {
             assert_eq!(params.color, Some(12));
             assert_eq!(params.options, 3);
             assert_eq!(params.name_tag_visibility, 1);
-            assert_eq!(params.prefix, horizon_world::nbt::Tag::String("[".into()));
+            assert_eq!(params.prefix, horizon_core::nbt::Tag::String("[".into()));
             assert_eq!(t.players, vec!["Steve".to_string()]);
         }
 
@@ -1117,13 +1901,13 @@ pub(crate) mod v26_1 {
             let mut w = Writer::new();
             w.string("t");
             w.i8(2);
-            w.nbt(&horizon_world::nbt::Tag::String("T".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("T".into()));
             w.i8(0);
             w.varint(0);
             w.varint(0);
             w.varint(21); // RESET
-            w.nbt(&horizon_world::nbt::Tag::String("".into()));
-            w.nbt(&horizon_world::nbt::Tag::String("".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("".into()));
+            w.nbt(&horizon_core::nbt::Tag::String("".into()));
             let body = team(&w.data).unwrap();
             let p =
                 play::Clientbound::decode(packet_ids::play::clientbound::SET_PLAYER_TEAM, &body)
@@ -1136,8 +1920,8 @@ pub(crate) mod v26_1 {
     }
 }
 
-/// 1.21.6 to 1.21.8. Clientbound nothing changes for a server: 1.21.6 sends set_equipment without the saddle
-/// slot (7), which 1.21.8 added, and entity data is laid out alike (the serializer ids differ only from 1.21.9,
+/// 1.21.6 to 1.21.8. Clientbound nothing changes for a server: set_equipment has the saddle slot (7) since 1.21.5,
+/// and entity data is laid out alike (the serializer ids differ only from 1.21.9,
 /// see adapter.rs). Serverbound, 1.21.8's `test_instance_block_action` names its test by identifier and 1.21.6
 /// by a VarInt id in a registry.
 pub(crate) mod v1_21_6 {
@@ -1155,6 +1939,7 @@ pub(crate) mod v1_21_6 {
     }
 }
 
+/// Adjacent-layout support for reverse-client step fixtures; the older-server reader lives in `translate/v1_21_5.rs`.
 /// 1.21.5 to 1.21.6 (protocol 770 to 771). Clientbound nothing changes for a server: 1.21.6 adds packets
 /// (waypoints, dialogs), which the id tables drop for a 1.21.5 server, and changes no field, enum or entity data
 /// serializer (checked against both Packets pages and both Entity metadata pages). Serverbound, `player_command`
@@ -1164,18 +1949,9 @@ pub(crate) mod v1_21_6 {
 /// Item components are read in 1.21.5's layout by `item.rs` (`ids::Quirks::components_before_1_21_6`), without
 /// a display on `attribute_modifiers` and the shearing fields of `equippable`. Not translated (see the TODOs):
 /// 1.21.6's dialog registries, which 1.21.5 lacks.
-pub(crate) mod v1_21_5 {
+#[cfg(test)]
+pub(crate) mod client_layout_v1_21_5 {
     use super::*;
-
-    /// Nothing: see the module doc.
-    pub fn clientbound(
-        _session: &Session,
-        _state: State,
-        _id: i32,
-        _payload: &[u8],
-    ) -> Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
 
     /// The pinned `player_command` with 1.21.5's actions: 26.3's leave bed (0) to start flying with an elytra
     /// (6) are 1.21.5's 2 to 8. The jump boost is kept.
@@ -1270,6 +2046,7 @@ pub(crate) mod v1_21_5 {
     }
 }
 
+/// Reverse-client layout helpers and test readers, independent of the older-server session reader.
 /// 1.21.4 to 1.21.5 (protocol 769 to 770): the mirror of `client_session::step_1_21_4`. Clientbound, the explosion's
 /// player knockback is three doubles in 1.21.5 and a double and two floats in 1.21.4; the player chat starts with a
 /// global index (a VarInt) 1.21.4 lacks; the team's name tag visibility and collision rule are VarInt enums where
@@ -1285,11 +2062,13 @@ pub(crate) mod v1_21_5 {
 ///
 /// Not translated (see the TODOs): the cooldown, whose item id 1.21.5 sends as an identifier (the item's name is
 /// needed: `ids.item` and the registry).
-pub(crate) mod v1_21_4 {
+pub(crate) mod client_layout_v1_21_4 {
     use super::*;
+    use crate::adapter::pinned_ids::entity_type as entity;
     use crate::entity_data::{Value, serializer};
 
     /// The clientbound packet `id` a 1.21.4 server sent (`payload` in 1.21.4's layout), in 1.21.5's layout.
+    #[cfg(test)]
     pub fn clientbound(
         _session: &Session,
         state: State,
@@ -1301,7 +2080,6 @@ pub(crate) mod v1_21_4 {
             return Ok(None);
         }
         Ok(Some(match id {
-            cb::EXPLODE => explode_up(payload)?,
             cb::PLAYER_CHAT => player_chat_up(payload)?,
             cb::SET_PLAYER_TEAM => team_up(payload)?,
             cb::UPDATE_ADVANCEMENTS => advancements_up(payload),
@@ -1325,6 +2103,7 @@ pub(crate) mod v1_21_4 {
     }
 
     /// The 1.21.5 id of a team enum name, from `table`.
+    #[cfg(test)]
     fn id_of(table: &[&str], name: &str) -> Result<i32> {
         table
             .iter()
@@ -1333,26 +2112,9 @@ pub(crate) mod v1_21_4 {
             .ok_or_else(|| crate::Error::new(format!("unknown team enum {name}")))
     }
 
-    /// The explosion's player knockback: 1.21.4 writes a double, then two floats; 1.21.5 three doubles.
-    fn explode_up(payload: &[u8]) -> Result<Vec<u8>> {
-        let mut r = Reader::new(payload);
-        let mut w = Writer::new();
-        for _ in 0..3 {
-            w.f64(r.f64()?);
-        }
-        let knockback = r.bool()?;
-        w.bool(knockback);
-        if knockback {
-            w.f64(r.f64()?);
-            w.f64(f64::from(r.f32()?));
-            w.f64(f64::from(r.f32()?));
-        }
-        w.bytes(r.rest());
-        Ok(w.data)
-    }
-
     /// A player chat with the global index 1.21.5 starts it with.
     // TODO(step3): what 1.21.5's global index counts (the messages of the whole server, vanilla's count). 0 until known.
+    #[cfg(test)]
     fn player_chat_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut w = Writer::new();
         w.varint(0);
@@ -1362,6 +2124,7 @@ pub(crate) mod v1_21_4 {
 
     /// A team update with its name tag visibility and collision rule as 1.21.5's VarInt enums. Methods: 0 create
     /// (entities after the suffix), 1 remove, 2 update, 3 add entities, 4 remove entities.
+    #[cfg(test)]
     fn team_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
@@ -1390,6 +2153,7 @@ pub(crate) mod v1_21_4 {
 
     /// The advancements with 1.21.5's show flag after the removed identifiers, the last field of 1.21.4's.
     // TODO(step3): what 1.21.5's show flag does (the downloaded pages give only its name); false keeps 1.21.4's behaviour.
+    #[cfg(test)]
     fn advancements_up(payload: &[u8]) -> Vec<u8> {
         let mut p = payload.to_vec();
         p.push(0);
@@ -1397,6 +2161,7 @@ pub(crate) mod v1_21_4 {
     }
 
     /// A serverbound chat packet without the checksum 1.21.5 adds as its last byte.
+    #[cfg(test)]
     pub(crate) fn without_checksum(payload: &[u8]) -> Vec<u8> {
         payload[..payload.len().saturating_sub(1)].to_vec()
     }
@@ -1405,6 +2170,7 @@ pub(crate) mod v1_21_4 {
     /// empty slot, since a hash names no item.
     // TODO(step3): a 1.21.4 server reads the changed slots only to track what the client shows; an empty one
     // makes it resend the true stack. Check that against 1.21.4's handleContainerClick.
+    #[cfg(test)]
     pub(crate) fn container_click(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
@@ -1426,27 +2192,19 @@ pub(crate) mod v1_21_4 {
         Ok(w.data)
     }
 
-    /// Entity types (26.3 ids) whose entity data 1.21.5 changed, from the 1.21.4 wiki's classes.
-    pub(crate) const CHICKEN: i32 = 26;
-    pub(crate) const COW: i32 = 30;
-    pub(crate) const DOLPHIN: i32 = 36;
-    pub(crate) const EXPERIENCE_ORB: i32 = 50;
-    pub(crate) const MOOSHROOM: i32 = 87;
-    pub(crate) const PIG: i32 = 101;
-    pub(crate) const PIGLIN: i32 = 102;
-    pub(crate) const STRIDER: i32 = 132;
-    pub(crate) const TURTLE: i32 = 141;
-    pub(crate) const WOLF: i32 = 152;
+    pub(crate) use crate::adapter::pinned_ids::entity_type::{
+        CHICKEN, COW, DOLPHIN, EXPERIENCE_ORB, MOOSHROOM, PIG, PIGLIN, STRIDER, TURTLE, WOLF,
+    };
     /// Minecart, chest, furnace, hopper, spawner, TNT and command block minecarts: Abstract Minecart's fields.
-    pub(crate) const MINECARTS: [i32; 7] = [86, 25, 57, 66, 125, 137, 29];
-
-    /// Entity data a 1.21.4 server sent for the entity (`session` knows its kind), in 1.21.5's indexes.
-    pub fn entity_data(session: &Session, data: &mut play::SetEntityData) {
-        let Some(kind) = session.kinds.lock().unwrap().get(&data.id).copied() else {
-            return;
-        };
-        remap_entity_data(kind, data, true);
-    }
+    pub(crate) const MINECARTS: [i32; 7] = [
+        entity::MINECART,
+        entity::CHEST_MINECART,
+        entity::FURNACE_MINECART,
+        entity::HOPPER_MINECART,
+        entity::SPAWNER_MINECART,
+        entity::TNT_MINECART,
+        entity::COMMAND_BLOCK_MINECART,
+    ];
 
     /// The index an entry of `kind` has on the other side: `up` from 1.21.4 to 1.21.5, otherwise back. `None` when
     /// the other release has no such field. Minecarts are not here (see `remap_entity_data`).
@@ -1536,6 +2294,7 @@ pub(crate) mod v1_21_4 {
     }
 
     /// A paletted container as 1.21.4 sends it, its data array's length (a VarInt) left out: 1.21.5's.
+    #[cfg(test)]
     fn paletted_up(r: &mut Reader, w: &mut Writer, blocks: bool) -> Result<()> {
         let bits = r.u8()?;
         w.u8(bits);
@@ -1556,6 +2315,7 @@ pub(crate) mod v1_21_4 {
 
     /// The sections of a chunk column (or its biomes only) in 1.21.4's layout to 1.21.5's: the block count stays,
     /// and each container loses its data array's length.
+    #[cfg(test)]
     fn sections_up(data: &[u8], biomes_only: bool) -> Result<Vec<u8>> {
         let mut r = Reader::new(data);
         let mut w = Writer::new();
@@ -1571,18 +2331,19 @@ pub(crate) mod v1_21_4 {
 
     /// The heightmaps: 1.21.4's NBT compound of long arrays by name; 1.21.5's a VarInt count, then a VarInt type and
     /// a long array per heightmap. A name 1.21.5 has no id for is dropped.
+    #[cfg(test)]
     fn heightmaps_up(r: &mut Reader, w: &mut Writer) -> Result<()> {
-        let horizon_world::nbt::Tag::Compound(map) = r.nbt()? else {
+        let horizon_core::nbt::Tag::Compound(map) = r.nbt()? else {
             return Err(crate::Error::new("heightmaps: not a compound"));
         };
         let known: Vec<(i32, Vec<i64>)> = HEIGHTMAPS
             .iter()
-            .filter_map(|&(kind, name)| {
-                match map.get(&horizon_world::nbt::JavaString::from(name)) {
-                    Some(horizon_world::nbt::Tag::LongArray(longs)) => Some((kind, longs.clone())),
+            .filter_map(
+                |&(kind, name)| match map.get(&horizon_core::nbt::JavaString::from(name)) {
+                    Some(horizon_core::nbt::Tag::LongArray(longs)) => Some((kind, longs.clone())),
                     _ => None,
-                }
-            })
+                },
+            )
             .collect();
         w.varint(known.len() as i32);
         for (kind, longs) in known {
@@ -1594,6 +2355,7 @@ pub(crate) mod v1_21_4 {
 
     /// Level chunk with light, 1.21.4's layout to 1.21.5's (heightmaps and sections); the block entities and the
     /// light are alike.
+    #[cfg(test)]
     pub(crate) fn chunk_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
@@ -1607,13 +2369,17 @@ pub(crate) mod v1_21_4 {
     }
 
     /// Chunk biomes, 1.21.4's layout to 1.21.5's: the biome containers of the column's sections, lengths left out.
+    #[cfg(test)]
     pub(crate) fn chunks_biomes_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
-        w.i32(r.i32()?);
-        w.i32(r.i32()?);
-        let data = r.byte_array(r.remaining())?;
-        w.byte_array(&sections_up(&data, true)?);
+        let n = r.count(r.remaining())?;
+        w.varint(n as i32);
+        for _ in 0..n {
+            w.i64(r.i64()?);
+            let data = r.byte_array(2_097_152)?;
+            w.byte_array(&sections_up(&data, true)?);
+        }
         w.bytes(r.rest());
         Ok(w.data)
     }
@@ -1626,7 +2392,8 @@ pub(crate) mod v1_21_4 {
 /// count and the block particles; and a player's main hand and displayed skin parts moved into Avatar. The
 /// packets 1.21.10 added (the debug ones, code_of_conduct) and the serverbound debug subscription need no step:
 /// the id tables drop them.
-pub(crate) mod v1_21_8 {
+#[cfg(test)]
+pub(crate) mod client_layout_v1_21_8 {
     use super::*;
     use crate::buf::LpVec3;
 
@@ -1753,9 +2520,8 @@ pub(crate) mod v1_21_8 {
 
 /// 1.20.6 to 1.21 (protocol 766 to 767): the mirror of `client_session::step_1_20_6`. Clientbound, from the two
 /// Packets pages:
-/// - `level_particles` sends the particle (a VarInt) first in 1.20.6 and after the count in 1.21.
-/// - `explode`'s sound is a sound event holder in 1.21 (a VarInt, 0 for an inline one, then the location and the
-///   range); 1.20.6 sends the inline one alone.
+/// - `explode`'s sound is a sound event holder in both (a VarInt, 0 for an inline one, then the location and the
+///   range; javap on both clients' `ClientboundExplodePacket`), so it is the same bytes.
 /// - `projectile_power` is one double, the power, in 1.21; 1.20.6 sends the vector.
 /// - `merchant_offers`: a trade's costs are trade items in 1.21 (an item id, a count and the components they add,
 ///   no stack flag), and the second cost is optional. The stacks are read under 1.20.6's ids and components.
@@ -1764,11 +2530,13 @@ pub(crate) mod v1_21_8 {
 /// bytes in both, and the other packets 1.21 adds or drops are left to the id tables.
 ///
 /// Not translated: the entity data serializers (the list of 1.20.6 and 1.21 is not in the wiki pages we have).
-pub(crate) mod v1_20_6 {
+pub(crate) mod client_layout_v1_20_6 {
+    #[cfg(test)]
     use super::*;
 
     /// The bytes of 1.20.6's stack (a Slot, its components read under 1.20.6's ids) at `r`, which moves past them.
     /// A stack with no components is measured alone; the stack codec only reads the ones that have some.
+    #[cfg(test)]
     pub(crate) fn slot<'a>(
         payload: &'a [u8],
         r: &mut Reader<'a>,
@@ -1794,12 +2562,9 @@ pub(crate) mod v1_20_6 {
         Ok(&tail[..len])
     }
 
-    /// The bytes of `LEVEL_PARTICLES` between the particle and its data in both layouts: the long-distance flag,
-    /// three doubles, four floats and the count.
-    pub(crate) const LEVEL_PARTICLES_HEAD: usize = 1 + 24 + 16 + 4;
-
     /// The clientbound packet `id` a 1.20.6 server sent (`payload` in 1.20.6's layout), in 1.21's layout; `None`
     /// when laid out alike.
+    #[cfg(test)]
     pub fn clientbound(
         session: &Session,
         state: State,
@@ -1811,7 +2576,6 @@ pub(crate) mod v1_20_6 {
             return Ok(None);
         }
         Ok(match id {
-            cb::LEVEL_PARTICLES => Some(level_particles(payload)?),
             cb::EXPLODE => Some(explode(payload)?),
             cb::PROJECTILE_POWER => Some(projectile_power(payload)?),
             cb::MERCHANT_OFFERS => Some(merchant_offers(session, payload)?),
@@ -1819,20 +2583,8 @@ pub(crate) mod v1_20_6 {
         })
     }
 
-    /// level_particles: the particle goes after the count, before its data.
-    fn level_particles(payload: &[u8]) -> Result<Vec<u8>> {
-        let mut r = Reader::new(payload);
-        let particle = r.varint()?;
-        let head = r.bytes(LEVEL_PARTICLES_HEAD)?;
-        let mut w = Writer::new();
-        w.bytes(head);
-        w.varint(particle);
-        w.bytes(r.rest());
-        Ok(w.data)
-    }
-
-    /// explode: the sound is a holder in 1.21, and an inline one (0) here; the two explosion particles have no
-    /// data, so they are read as their ids alone.
+    /// explode: the sound is a holder in both releases; the packet is the same bytes.
+    #[cfg(test)]
     fn explode(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         r.bytes(24 + 4)?; // the centre and the strength
@@ -1844,13 +2596,13 @@ pub(crate) mod v1_20_6 {
         r.varint()?; // the large explosion particle's id
         let mut w = Writer::new();
         w.bytes(r.since(0));
-        w.varint(0);
         w.bytes(r.rest());
         Ok(w.data)
     }
 
     /// projectile_power: 1.21 sends the power's length; 1.20.6 sends the vector it is along.
     // TODO(step3): verify that 1.21's power is the length of 1.20.6's vector (the wiki gives only the field).
+    #[cfg(test)]
     fn projectile_power(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let id = r.varint()?;
@@ -1863,6 +2615,7 @@ pub(crate) mod v1_20_6 {
 
     /// merchant_offers: each cost is a trade item in 1.21 and a stack in 1.20.6; the second is optional. The
     /// output stack, the rest of each offer and the list's end are the same bytes.
+    #[cfg(test)]
     fn merchant_offers(session: &Session, payload: &[u8]) -> Result<Vec<u8>> {
         let Some(ids) = session.version.ids() else {
             return Ok(payload.to_vec());
@@ -1892,6 +2645,7 @@ pub(crate) mod v1_20_6 {
     /// A 1.20.6 stack as a 1.21 trade item: its item id, its count and the components it adds. A trade item has no
     /// stack flag, and no removed components: a cost never has any, so one is refused.
     // TODO(step3): a cost with removed components cannot be translated yet; it makes the packet fail.
+    #[cfg(test)]
     fn trade_item(raw: &[u8], w: &mut Writer) -> Result<()> {
         let mut r = Reader::new(raw);
         let count = r.varint()?;
@@ -1914,18 +2668,6 @@ pub(crate) mod v1_20_6 {
         w.bytes(r.rest());
         Ok(())
     }
-
-    /// use_item: a 1.20.6 server reads the hand and the sequence; 1.21's yaw and pitch are dropped.
-    pub fn use_item(session: &Session, id: i32, payload: &[u8]) -> Result<Option<(i32, Vec<u8>)>> {
-        let mut r = Reader::new(payload);
-        let mut w = Writer::new();
-        w.varint(r.varint()?);
-        w.varint(r.varint()?);
-        Ok(session
-            .version
-            .serverbound_id(State::Play, id)
-            .map(|mapped| (mapped, w.data)))
-    }
 }
 
 /// 1.21 and 1.21.1 (protocol 767) to 1.21.2 and 1.21.3 (768). Packets not named here are laid out alike.
@@ -1934,7 +2676,8 @@ pub(crate) mod v1_20_6 {
 /// vector and the explosion particles as a list; 1.21.1 sends its records and a block interaction), the recipe
 /// packets (recipe_book_add/remove/settings, update_recipes, place_ghost_recipe: the recipe book was reworked and
 /// the display carries no 1.21.1 recipe id), and serverbound packets (1.21.1's player_input is steer_vehicle).
-pub(crate) mod v1_21_1 {
+#[cfg(test)]
+pub(crate) mod client_layout_v1_21_1 {
     use super::*;
 
     /// The sea level 1.21.2 sends after the portal cooldown; 1.21.1 has none, and the overworld's is 63.
@@ -2218,10 +2961,35 @@ pub(crate) mod v1_21_1 {
             for _ in 0..3 {
                 r.bool().unwrap();
             }
-            let info = spawn_info(&mut r).unwrap();
+            let (info, _) = spawn_info(&mut r, ServerVersion::V1_21_3).unwrap();
             assert_eq!((info.portal_cooldown, info.sea_level), (5, SEA_LEVEL));
             assert!(r.bool().unwrap());
             assert_eq!(r.remaining(), 0);
+        }
+
+        #[test]
+        fn a_pre_1_21_2_login_synthesizes_its_dimensions_sea_level() {
+            for (dimension, sea_level) in [
+                ("minecraft:the_nether", 32),
+                ("minecraft:the_end", 0),
+                ("minecraft:overworld", 63),
+                ("custom:dim", 63),
+            ] {
+                let mut w = Writer::new();
+                w.varint(0);
+                w.string(dimension);
+                w.i64(42);
+                w.u8(0);
+                w.i8(-1);
+                w.bool(false);
+                w.bool(false);
+                w.bool(false);
+                w.varint(5);
+                let (info, _) =
+                    spawn_info(&mut Reader::new(&w.data), ServerVersion::V1_21_1).unwrap();
+                assert_eq!(info.sea_level, sea_level, "{dimension}");
+                assert_eq!(info.portal_cooldown, 5, "{dimension}");
+            }
         }
 
         #[test]
@@ -2272,219 +3040,10 @@ pub(crate) mod v1_21_1 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn a_1_21_11_unknown_entity_is_dropped_and_vanilla_entities_are_remapped() {
-        let session = Session::new(ServerVersion::V1_21_11);
-        for (kind, data, expected) in [
-            (157, 0, None),
-            (0, 0, Some((0, 0))),
-            (51, 27, Some((52, 28))), // falling block, with a state whose id changed
-        ] {
-            let packet = play::Clientbound::AddEntity(play::AddEntity {
-                id: 7,
-                uuid: 1,
-                kind,
-                position: [0.0; 3],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data,
-            });
-            let body = strip_id(packet.encode());
-            let translated = clientbound(
-                &session,
-                State::Play,
-                packet_ids::play::clientbound::ADD_ENTITY,
-                &body,
-            )
-            .unwrap();
-            match expected {
-                None => assert!(translated.is_none()),
-                Some(expected) => {
-                    let (id, body) = translated.unwrap();
-                    assert_eq!(id, packet_ids::play::clientbound::ADD_ENTITY);
-                    let p = play::Clientbound::decode(id, &body.unwrap()).unwrap();
-                    let play::Clientbound::AddEntity(e) = p else {
-                        panic!("{p:?}");
-                    };
-                    assert_eq!((e.kind, e.data), expected);
-                    assert_eq!(e.id, 7);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_1_21_11_unknown_block_entity_update_is_dropped() {
-        let session = Session::new(ServerVersion::V1_21_11);
-        for (kind, expected) in [(49, None), (1, Some(1))] {
-            let packet = play::Clientbound::BlockEntityData(play::BlockEntityData {
-                pos: [1, 2, 3],
-                kind,
-                tag: horizon_world::nbt::Tag::Compound(Default::default()),
-            });
-            let body = strip_id(packet.encode());
-            let translated = clientbound(
-                &session,
-                State::Play,
-                packet_ids::play::clientbound::BLOCK_ENTITY_DATA,
-                &body,
-            )
-            .unwrap();
-            match expected {
-                None => assert!(translated.is_none()),
-                Some(expected) => {
-                    let (id, body) = translated.unwrap();
-                    assert_eq!(id, packet_ids::play::clientbound::BLOCK_ENTITY_DATA);
-                    let p = play::Clientbound::decode(id, &body.unwrap()).unwrap();
-                    let play::Clientbound::BlockEntityData(b) = p else {
-                        panic!("{p:?}");
-                    };
-                    assert_eq!(b.kind, expected);
-                    assert_eq!(b.pos, [1, 2, 3]);
-                }
-            }
-        }
-    }
-
-    fn ids() -> &'static Ids {
-        super::super::ServerVersion::V26_2.ids().unwrap()
-    }
-
-    #[test]
-    fn a_26_2_chunk_section_on_the_global_palette_is_repacked_wider() {
-        let ids = ids();
-        // Every block a different state from 0..4096: past 8 bits, so the global palette at 15 bits.
-        let values: Vec<i32> = (0..4096).map(|i| 13000 + i).collect();
-        let old = Paletted::from_values(&values, Strategy::Blocks, 15);
-        assert_eq!(old.bits, 15);
-        let new = renumber_states(ids, &old, 16);
-        assert_eq!(new.bits, 16);
-        // oak_slab's first state, 13330 in 26.2, is 15177 in 26.3.
-        assert_eq!(new.get(330), 15177);
-        assert_eq!(new.get(0), ids.block_state.up(13000).unwrap());
-    }
-
-    #[test]
-    fn a_26_2_move_reads_as_26_3s() {
-        let mut w = Writer::new();
-        w.varint(7);
-        w.i16(4096);
-        w.i16(0);
-        w.i16(-2048);
-        w.bool(true);
-        let body = move_entity(&w.data, true, false).unwrap();
-        let p = play::Clientbound::decode(packet_ids::play::clientbound::MOVE_ENTITY_POS, &body)
-            .unwrap();
-        assert_eq!(
-            p,
-            play::Clientbound::MoveEntityPos(play::MoveEntityPos(play::MoveEntity {
-                id: 7,
-                delta: Some(play::VecDelta::Linear([4096, 0, -2048])),
-                rotation: None,
-                on_ground: true,
-            }))
-        );
-        let mut w = Writer::new();
-        w.varint(7);
-        w.i8(10);
-        w.i8(-20);
-        w.bool(false);
-        let body = move_entity(&w.data, false, true).unwrap();
-        let p = play::Clientbound::decode(packet_ids::play::clientbound::MOVE_ENTITY_ROT, &body)
-            .unwrap();
-        assert_eq!(
-            p,
-            play::Clientbound::MoveEntityRot(play::MoveEntityRot(play::MoveEntity {
-                id: 7,
-                delta: None,
-                rotation: Some((10, -20)),
-                on_ground: false,
-            }))
-        );
-    }
-
-    #[test]
-    fn a_26_2_swing_becomes_a_swing_animation() {
-        let (id, body) = animate(&[5, 3]).unwrap();
-        assert_eq!(id, packet_ids::play::clientbound::SWING_ANIMATION);
-        let p = play::Clientbound::decode(id, &body).unwrap();
-        assert_eq!(
-            p,
-            play::Clientbound::SwingAnimation(play::SwingAnimation {
-                id: 5,
-                hand: 1,
-                kind: 1,
-                duration: 6
-            })
-        );
-        assert_eq!(
-            animate(&[5, 4]).unwrap(),
-            (packet_ids::play::clientbound::ANIMATE, vec![5, 1])
-        );
-    }
-
-    #[test]
-    fn falling_blocks_are_known_in_both_numberings() {
-        let ids = ids();
-        assert_eq!(
-            ids.entity_type
-                .down(packet_ids_entity::FALLING_BLOCK)
-                .and_then(|o| ids.entity_type.up(o)),
-            Some(packet_ids_entity::FALLING_BLOCK)
-        );
-    }
-
-    #[test]
-    fn a_26_2_light_mask_of_longs_becomes_26_3s_bytes() {
-        let mut w = Writer::new();
-        w.varint(3);
-        w.varint(-2);
-        // Sky mask: sections 0 and 2 (one long, 0b101); block mask: section 9 (bit 9); both empty masks none.
-        for mask in [&[0b101_i64][..], &[1 << 9], &[], &[]] {
-            w.varint(mask.len() as i32);
-            mask.iter().for_each(|&l| w.i64(l));
-        }
-        w.varint(0);
-        w.varint(0);
-        let body = light_update(&w.data).unwrap();
-        let p =
-            play::Clientbound::decode(packet_ids::play::clientbound::LIGHT_UPDATE, &body).unwrap();
-        let play::Clientbound::LightUpdate(l) = p else {
-            panic!("{p:?}");
-        };
-        assert_eq!((l.x, l.z), (3, -2));
-        assert_eq!(l.light.sky_mask, vec![0b101]);
-        assert_eq!(l.light.block_mask, vec![0, 0b10]);
-        assert!(l.light.empty_sky_mask.is_empty());
-    }
-
-    #[test]
-    fn a_26_3_destroy_direction_change_is_not_sent_to_26_2() {
-        let session = Session::new(super::super::ServerVersion::V26_2);
-        let action = |n: i32| {
-            let mut w = Writer::new();
-            w.varint(n);
-            w.i64(0);
-            w.u8(1);
-            serverbound(
-                &session,
-                State::Play,
-                packet_ids::play::serverbound::PLAYER_ACTION,
-                &w.data,
-            )
-            .unwrap()
-            .map(|(_, payload)| payload[0])
-        };
-        assert_eq!(action(0), Some(0)); // start destroying
-        assert_eq!(action(1), None); // change_destroy_direction, new in 26.3
-        assert_eq!(action(3), Some(2)); // stop destroying: 3 in 26.3, 2 in 26.2
-    }
-}
+#[cfg(test)]
+mod legacy_registry_tests;
 
 /// 26.2's readers, for the tests of the layout written for a 26.2 client (`layout_26_2`).
 #[cfg(test)]
@@ -2492,12 +3051,26 @@ pub(super) mod tests_support {
     use super::*;
 
     pub fn login_26_2(payload: &[u8]) -> Result<Vec<u8>> {
-        login(payload)
+        login(
+            &Session::new(ServerVersion::V26_2),
+            payload,
+            ServerVersion::V26_2,
+        )
     }
     pub fn respawn_26_2(payload: &[u8]) -> Result<Vec<u8>> {
-        respawn(payload)
+        respawn(
+            &Session::new(ServerVersion::V26_2),
+            payload,
+            ServerVersion::V26_2,
+        )
     }
     pub fn advancements_26_2(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
-        advancements(ids, payload)
+        advancements(ids, payload, true)
     }
 }
+
+#[cfg(test)]
+mod sign_update_tests;
+
+#[cfg(test)]
+mod accept_teleportation_tests;

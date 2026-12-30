@@ -2,7 +2,7 @@
 //! of those versions look. [`Walker::legacy_children`] answers for the types whose
 //! shape differs from the general code of [`super`]; the other types fall through.
 use super::{Key, Ty, Walker, as_str, key, namespaced};
-use crate::nbt::Tag;
+use horizon_core::nbt::Tag;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -17,7 +17,7 @@ thread_local! {
     static MARKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Mark the untyped entity trees of data read with the schema at `k`.
+/// Run the legacy item read hook and mark entity trees unknown to the schema at `k`.
 pub(in crate::datafix) fn mark_untyped(root: Ty, data: &mut Tag, k: Key) {
     if k >= END {
         return;
@@ -63,6 +63,12 @@ impl Walker<'_> {
     pub(super) fn legacy_children(&mut self, ty: Ty, v: &mut Tag) -> bool {
         let k = self.k;
         match ty {
+            // V99.addNames runs before the stack's fields are read. In particular an
+            // egg's EntityTag can omit its id, including on stacks nested in another entity.
+            Ty::ItemStack if MARKING.with(Cell::get) => {
+                crate::datafix::items::add_names_at(v, k);
+                false
+            }
             Ty::Entity => {
                 if k < key(705, 0) {
                     self.legacy_entity_old(v);
@@ -377,7 +383,9 @@ impl Walker<'_> {
 /// Whether the block entity id is registered in the schema at `k` (before 1.14).
 pub(super) fn legacy_block_entity_known(id: &str, k: Key) -> bool {
     if k < key(704, 0) {
-        return crate::datafix::flat_tables::BLOCK_ENTITIES_V99.contains(&id);
+        return crate::datafix::tables::tables()
+            .block_entities_v99
+            .contains(&id);
     }
     match id {
         "minecraft:furnace"
@@ -420,7 +428,8 @@ pub(in crate::datafix) fn legacy_entity_known(id: &str, k: Key) -> bool {
     }
     static ERAS: OnceLock<[HashSet<String>; 5]> = OnceLock::new();
     let eras = ERAS.get_or_init(|| {
-        let mut set: HashSet<String> = crate::datafix::flat_tables::ENTITIES_V1460
+        let mut set: HashSet<String> = crate::datafix::tables::tables()
+            .entities_v1460
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
@@ -503,6 +512,6 @@ fn old_entity_known(id: &str, k: Key) -> bool {
         "ZombieVillager" | "Husk" => k >= key(702, 0),
         "Horse" | "Donkey" | "Mule" | "ZombieHorse" | "SkeletonHorse" => k >= key(703, 0),
         "EntityHorse" => k < key(703, 0),
-        _ => crate::datafix::flat_tables::ENTITIES_V99.contains(&id),
+        _ => crate::datafix::tables::tables().entities_v99.contains(&id),
     }
 }

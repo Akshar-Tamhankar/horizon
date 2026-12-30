@@ -1,16 +1,17 @@
-//! `SocialInteractionsScreen`: the players of the server in three tabs (All, Hidden, Blocked),
+//! `SocialInteractionsScreen`: the players of the server in three tabs (All, Muted, Blocked),
 //! a search box, and a row for each with the button that hides or shows its chat. The
-//! Blocked tab and each row's report button belong to Mojang's services, which Horizon does
-//! not offer: the first lists no one, the second is the disabled button vanilla shows when
-//! reporting is off.
+//! Blocked tab lists the players the account has blocked outside the game (`UserApiService`
+//! 's block list). Each row's report button is the disabled button vanilla shows when
+//! reporting is off; the reporting screens are a later part.
 use crate::{
     hud::{HudAtlas, HudBatch, rgba},
     hud_layout, tab_list,
     text::Text,
     ui,
 };
+use std::time::{Duration, Instant};
 
-pub const TITLE: &str = "gui.socialInteractions.title";
+pub const TITLE: &str = "gui.player_interactions.title";
 /// `SocialInteractionsScreen`'s page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -30,17 +31,58 @@ pub struct Entry {
     pub removed: bool,
     pub local: bool,
 }
-/// What the screen shows (game/social.rs fills it).
+/// What the screen shows (game/network/social.rs fills it).
 #[derive(Clone, Debug, Default)]
 pub struct SocialView {
     pub page: Page,
     pub search: String,
     /// The rows of the page, sorted and filtered as `SocialInteractionsPlayerList` does.
     pub entries: Vec<Entry>,
-    /// `serverLabel`: the server's name and the players online.
-    pub server_label: Text,
+    /// `SocialInteractionsScreen.initializeTitleWidget`.
+    pub server_name: String,
+    /// The All tab counts other players before the page and search filters.
+    pub other_players: usize,
     pub scroll: f32,
 }
+
+impl SocialView {
+    pub fn title(&self) -> Text {
+        if self.server_name.is_empty() {
+            Text::tr(TITLE, &[])
+        } else {
+            Text::tr("gui.player_interactions.title.full", &[&self.server_name])
+        }
+    }
+
+    fn tab_label(&self, page: Page) -> Text {
+        let label = match page {
+            Page::All => Text::tr("gui.player_interactions.tab_all", &[&self.other_players]),
+            Page::Hidden => Text::tr("gui.player_interactions.tab_muted", &[]),
+            Page::Blocked => Text::tr("gui.player_interactions.tab_blocked", &[]),
+        };
+        if self.page == page {
+            label.underlined()
+        } else {
+            label
+        }
+    }
+
+    /// `PlayerInteractionsTab` shows a search miss before the empty-tab message.
+    fn empty_note(&self) -> Text {
+        if !self.search.is_empty() {
+            return Text::tr("gui.player_interactions.search.no_results", &[]);
+        }
+        match self.page {
+            Page::All => Text::tr("gui.player_interactions.empty", &[]),
+            Page::Hidden => Text::tr("gui.player_interactions.empty_muted", &[]),
+            Page::Blocked => Text::translate(
+                "gui.player_interactions.empty_blocked",
+                &[Text::tr("gui.player_interactions.empty_blocked.link", &[])],
+            ),
+        }
+    }
+}
+
 /// What a click does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -90,6 +132,11 @@ pub fn max_scroll(h: f32, rows: usize) -> f32 {
     // `AbstractSelectionList.contentHeight`: the rows and 4px.
     (rows as f32 * ITEM_HEIGHT + 4.0 - (list_end(h) - LIST_START)).max(0.0)
 }
+/// `AbstractSelectionList.scrollBarX`: the scrollbar's column, six pixels
+/// right of the rows and two more (`getRowRight + scrollbarWidth + 2`).
+pub fn scrollbar_x(w: f32) -> f32 {
+    row_left(w) + ROW_WIDTH + 6.0 + 2.0
+}
 fn tabs(w: f32) -> [(f32, Page); 3] {
     let width = (ROW_WIDTH / 3.0).floor();
     let (left, right) = (row_left(w), row_left(w) + ROW_WIDTH);
@@ -98,15 +145,6 @@ fn tabs(w: f32) -> [(f32, Page); 3] {
         (((left + right - width) / 2.0 + 1.0).floor(), Page::Hidden),
         (right - width + 1.0, Page::Blocked),
     ]
-}
-fn tab_label(page: Page, selected: bool) -> Text {
-    let key = match page {
-        Page::All => "gui.socialInteractions.tab_all",
-        Page::Hidden => "gui.socialInteractions.tab_hidden",
-        Page::Blocked => "gui.socialInteractions.tab_blocked",
-    };
-    let label = Text::translate(key, &[]);
-    if selected { label.underlined() } else { label }
 }
 /// A row's content rectangle (`Entry.getContentX/Y/Width/Height`: 2px in from the row), `y` the
 /// row's top.
@@ -128,14 +166,36 @@ fn row_buttons(w: f32, y: f32) -> ([f32; 2], [f32; 2]) {
     let report = [x + (width - 20.0 - 4.0), y + (height - 20.0) / 2.0];
     (hide, report)
 }
-fn status(e: &Entry) -> Option<Text> {
-    let key = match (e.hidden, e.removed) {
-        (true, true) => "gui.socialInteractions.status_hidden_offline",
-        (true, false) => "gui.socialInteractions.status_hidden",
-        (false, true) => "gui.socialInteractions.status_offline",
-        (false, false) => return None,
+/// `PresenceStatusWidget.statusComponent` decorates presence with chat visibility.
+fn status(e: &Entry, page: Page) -> Option<Text> {
+    if !e.removed && !e.hidden && page != Page::Blocked {
+        return None;
+    }
+    let presence = if e.removed {
+        Text::tr("gui.friends.presence.status.offline", &[])
+    } else {
+        Text::tr("gui.friends.presence.status.online", &[])
     };
-    Some(Text::translate(key, &[]).italic())
+    let status = if page == Page::Blocked {
+        Text::translate("gui.player_options.status.blocked", &[presence])
+    } else if e.hidden {
+        Text::translate("gui.player_options.status.muted", &[presence])
+    } else {
+        presence
+    };
+    Some(status.italic())
+}
+
+fn toggle_label(e: &Entry) -> Text {
+    let action = if e.hidden {
+        "gui.player_options.unmute"
+    } else {
+        "gui.player_options.mute"
+    };
+    Text::option_name_value(
+        Text::tr(action, &[]),
+        Text::tr("gui.player_interactions.narration.entry", &[&e.name]),
+    )
 }
 /// The rows that show: the first one at `getY() + 2 - scroll` (`getFirstEntryY`).
 fn visible(view: &SocialView, h: f32) -> impl Iterator<Item = (usize, f32)> + '_ {
@@ -149,6 +209,27 @@ fn visible(view: &SocialView, h: f32) -> impl Iterator<Item = (usize, f32)> + '_
 /// The search box's rectangle.
 pub fn search_box(w: f32) -> [f32; 4] {
     [margin_x(w) + 28.0, 74.0, 200.0, 15.0]
+}
+/// `ContainerEventHandler.mouseClicked`: the screen's children in order, which
+/// the social screen inherits without an override of its own. A click inside
+/// the search box is that `EditBox`'s own `onClick` (the caret goes under the
+/// pointer); the tabs, the rows' buttons and Done come after it.
+pub fn search_click_at(size: (f32, f32), cursor: (f32, f32)) -> bool {
+    let [x, y, w, h] = search_box(size.0);
+    ui::hovered(cursor, x, y, w, h)
+}
+/// What the click at `cursor` belongs to: the search box first (the screen's
+/// child order), then the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Search,
+    Action(Action),
+}
+pub fn click_kind(size: (f32, f32), cursor: (f32, f32), view: &SocialView) -> Option<Click> {
+    if search_click_at(size, cursor) {
+        return Some(Click::Search);
+    }
+    click(size, cursor, view).map(Click::Action)
 }
 /// Done's rectangle (`HeaderAndFooterLayout`'s footer).
 fn done(w: f32, h: f32) -> [f32; 4] {
@@ -185,8 +266,33 @@ pub fn click(size: (f32, f32), cursor: (f32, f32), view: &SocialView) -> Option<
     }
     None
 }
-/// The tooltip of what the cursor is over.
-fn tooltip(size: (f32, f32), cursor: (f32, f32), view: &SocialView) -> Option<Text> {
+/// `PlayerEntry.TOOLTIP_DELAY`: a row button's tooltip shows once the cursor
+/// has rested on that same button for half a second.
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// The row button whose tooltip the cursor is over.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tip {
+    Report(u128),
+    Toggle { id: u128, hidden: bool },
+}
+
+impl Tip {
+    fn text(self) -> Text {
+        match self {
+            Tip::Report(_) => Text::translate("gui.player_options.report.tooltip.disabled", &[]),
+            Tip::Toggle { hidden: true, .. } => {
+                Text::translate("gui.player_options.unmute.tooltip", &[])
+            }
+            Tip::Toggle { hidden: false, .. } => {
+                Text::translate("gui.player_options.mute.tooltip", &[])
+            }
+        }
+    }
+}
+
+/// The tooltip of what the cursor is over: the row button it names.
+fn tip_at(size: (f32, f32), cursor: (f32, f32), view: &SocialView) -> Option<Tip> {
     let (w, h) = size;
     if cursor.1 < LIST_START || cursor.1 >= list_end(h) {
         return None;
@@ -198,35 +304,46 @@ fn tooltip(size: (f32, f32), cursor: (f32, f32), view: &SocialView) -> Option<Te
         }
         let (hide, report) = row_buttons(w, y);
         if ui::hovered(cursor, hide[0], hide[1], 20.0, 20.0) {
-            let key = if e.hidden {
-                "gui.socialInteractions.tooltip.show"
-            } else {
-                "gui.socialInteractions.tooltip.hide"
-            };
-            return Some(Text::translate(key, &[]));
+            return Some(Tip::Toggle {
+                id: e.id,
+                hidden: e.hidden,
+            });
         }
         if ui::hovered(cursor, report[0], report[1], 20.0, 20.0) {
-            return Some(Text::translate(
-                "gui.socialInteractions.tooltip.report.disabled",
-                &[],
-            ));
+            return Some(Tip::Report(e.id));
         }
     }
     None
 }
-pub fn draw(
-    batch: &mut HudBatch,
-    atlas: &HudAtlas,
-    cursor: (f32, f32),
-    view: &SocialView,
-    search: &mut ui::EditBox,
-    in_world: bool,
-) {
+
+/// `WidgetTooltipHolder`'s delay: the tooltip of the control the cursor has
+/// rested on for `TOOLTIP_DELAY`, and nothing while it moves between them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TooltipDelay {
+    hovered: Option<(Tip, Instant)>,
+}
+
+impl TooltipDelay {
+    /// The tip to draw at `now`, starting the wait when the cursor reaches a
+    /// new button (vanilla's `displayStartTime`).
+    pub fn shown(&mut self, hovered: Option<Tip>, now: Instant) -> Option<Tip> {
+        let Some(tip) = hovered else {
+            self.hovered = None;
+            return None;
+        };
+        match self.hovered {
+            Some((t, at)) if t == tip => (now.duration_since(at) > TOOLTIP_DELAY).then_some(tip),
+            _ => {
+                self.hovered = Some((tip, now));
+                None
+            }
+        }
+    }
+}
+/// `SocialInteractionsScreen.extractBackground`: the menu, panel and search icon.
+pub fn draw_background(batch: &mut HudBatch, atlas: &HudAtlas, in_world: bool) {
     let (w, h) = (batch.width, batch.height);
     ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
-    let title = Text::translate(TITLE, &[]);
-    let tw = atlas.font.width_text(&title);
-    batch.text_styled(atlas, &title, ((w - tw) / 2.0).floor(), 15.0, WHITE, true);
     // `extractBackground`: the panel and the search icon.
     let mx = margin_x(w) + 3.0;
     ui::blit_sprite(
@@ -248,14 +365,19 @@ pub fn draw(
         12.0,
         WHITE,
     );
-    batch.text_styled(
-        atlas,
-        &view.server_label,
-        margin_x(w) + 8.0,
-        35.0,
-        WHITE,
-        true,
-    );
+}
+
+/// Draw the widgets and return the delayed tooltip for the screen's overlay pass.
+pub fn draw_contents(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    cursor: (f32, f32),
+    view: &SocialView,
+    search: &mut ui::EditBox,
+    tooltip: &mut TooltipDelay,
+) -> Option<Text> {
+    let (w, h) = (batch.width, batch.height);
+    ui::centered_text(batch, atlas, &view.title(), 0.0, 15.0, w, WHITE);
     for (x, page) in tabs(w) {
         ui::button(
             batch,
@@ -264,7 +386,7 @@ pub fn draw(
             45.0,
             (ROW_WIDTH / 3.0).floor(),
             20.0,
-            &tab_label(page, view.page == page),
+            &view.tab_label(page),
             true,
             ui::hovered(cursor, x, 45.0, (ROW_WIDTH / 3.0).floor(), 20.0),
         );
@@ -280,8 +402,9 @@ pub fn draw(
     search.max_length = 16;
     search.text_color = WHITE;
     search.focused = true;
-    search.draw(batch, atlas, None);
-    // The rows, clipped to the list. It draws no scrollbar, but a focus step still walks them.
+    let hovered = search.hovered_at(cursor);
+    search.draw_hovered(batch, atlas, None, hovered);
+    // The rows, clipped to the list; a focus step still walks them.
     let max = max_scroll(h, view.entries.len());
     if max > 0.0 {
         crate::widgets::scroll_area(
@@ -295,7 +418,8 @@ pub fn draw(
     for (i, y) in visible(view, h) {
         let e = &view.entries[i];
         let [x, _, width, height] = row_rect(w, y);
-        let (fill, text_y) = match status(e) {
+        let status = status(e, view.page);
+        let (fill, text_y) = match &status {
             None => (BG_FILL, y + (height - 9.0) / 2.0),
             Some(_) => (BG_FILL_REMOVED, y + (height - 18.0) / 2.0),
         };
@@ -322,7 +446,7 @@ pub fn draw(
         }
         let text_x = skin_x + 24.0 + 4.0;
         batch.text(atlas, &e.name, text_x, text_y.floor(), WHITE, false);
-        if let Some(s) = status(e) {
+        if let Some(s) = status {
             batch.text_styled(
                 atlas,
                 &s,
@@ -346,14 +470,8 @@ pub fn draw(
             } else {
                 "mute_button"
             };
-            // The button's narration (`PlayerEntry`: `narration.hide` / `narration.show`).
-            let key = if e.hidden {
-                "gui.socialInteractions.narration.show"
-            } else {
-                "gui.socialInteractions.narration.hide"
-            };
             crate::widgets::record(
-                &Text::translate(key, &[Text::literal(e.name.clone())]).plain(),
+                &toggle_label(e).plain(),
                 [hide[0], hide[1], 20.0, 20.0],
                 true,
             );
@@ -380,6 +498,20 @@ pub fn draw(
     hud_layout::paint(batch, atlas, &faces);
     // `enableScissor`: from 4px below the list's top.
     batch.clip_since(start, 0.0, LIST_START + 4.0, w, list_end(h));
+    // `AbstractSelectionList.extractScrollbar`: the rows' scrollbar, right of
+    // them, when they overflow the list.
+    let content = view.entries.len() as f32 * ITEM_HEIGHT + 4.0;
+    if content > list_end(h) - LIST_START {
+        ui::scrollbar(
+            batch,
+            atlas,
+            scrollbar_x(w),
+            LIST_START,
+            list_end(h),
+            content,
+            view.scroll,
+        );
+    }
     // `Done`.
     let [dx, dy, dw, dh] = done(w, h);
     ui::action_button(
@@ -396,32 +528,24 @@ pub fn draw(
     );
     // The empty page's note, in place of the list.
     if view.entries.is_empty() {
-        let key = if !view.search.is_empty() {
-            Some("gui.socialInteractions.search_empty")
-        } else {
-            match view.page {
-                Page::Hidden => Some("gui.socialInteractions.empty_hidden"),
-                Page::Blocked => Some("gui.socialInteractions.empty_blocked"),
-                Page::All => None,
-            }
-        };
-        if let Some(key) = key {
-            let note = Text::translate(key, &[]);
-            let nw = atlas.font.width_text(&note);
-            let y = ((72.0 + list_end(h)) / 2.0).floor();
+        // The Blocked message includes a second paragraph about the Microsoft account.
+        let lines = atlas.font.split_lines(&view.empty_note(), ROW_WIDTH);
+        let y = ((LIST_START + list_end(h) - 9.0 * lines.len() as f32) / 2.0).floor();
+        for (i, (line, _)) in lines.iter().enumerate() {
+            let x = ((w - atlas.font.width_text(line)) / 2.0).floor();
             batch.text_styled(
                 atlas,
-                &note,
-                ((w - nw) / 2.0).floor(),
-                y,
+                line,
+                x,
+                y + 9.0 * i as f32,
                 rgba(170, 170, 170, 255),
                 true,
             );
         }
     }
-    if let Some(text) = tooltip((w, h), cursor, view) {
-        ui::tooltip(batch, atlas, &[text], cursor);
-    }
+    tooltip
+        .shown(tip_at((w, h), cursor, view), Instant::now())
+        .map(Tip::text)
 }
 
 #[cfg(test)]
@@ -437,6 +561,45 @@ mod tests {
             removed: false,
             local: false,
         }
+    }
+
+    #[test]
+    fn the_filtered_roster_keeps_its_count_and_translates_nested_labels() {
+        use crate::lang::{Language, scoped};
+
+        let strings = [
+            ("gui.player_interactions.title.full", "World %s"),
+            ("gui.player_interactions.tab_all", "%s others"),
+            ("gui.player_interactions.empty_blocked", "See %s"),
+            ("gui.player_interactions.empty_blocked.link", "your account"),
+            ("gui.player_interactions.search.no_results", "Nobody found"),
+            ("gui.player_options.status.muted", "Quiet (%s)"),
+            ("gui.friends.presence.status.offline", "away"),
+        ];
+        let language = Language::of(
+            "en_us",
+            strings.map(|(key, value)| (key.into(), value.into())),
+        );
+        scoped(language, || {
+            let mut view = SocialView {
+                page: Page::Blocked,
+                server_name: "Hill".into(),
+                other_players: 2,
+                ..Default::default()
+            };
+            assert_eq!(view.title().plain(), "World Hill");
+            assert_eq!(view.empty_note().plain(), "See your account");
+            view.search = "missing".into();
+            assert_eq!(view.empty_note().plain(), "Nobody found");
+            assert_eq!(view.tab_label(Page::All).plain(), "2 others");
+            let mut player = entry(1, "Alex");
+            player.hidden = true;
+            player.removed = true;
+            assert_eq!(
+                status(&player, Page::Hidden).unwrap().plain(),
+                "Quiet (away)"
+            );
+        });
     }
 
     /// A click on a row's button hides a shown player and shows a hidden one, a click on
@@ -516,5 +679,74 @@ mod tests {
         sort_entries(&mut rows);
         let names: Vec<_> = rows.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["me", "_x", "Alpha", "zed", "§odd"]);
+    }
+
+    /// `PlayerEntry.TOOLTIP_DELAY` (500 ms): the row buttons' tooltips wait
+    /// while container item tooltips do not. Moving to another button, or
+    /// away and back, starts the wait again.
+    #[test]
+    fn a_row_buttons_tooltip_waits_half_a_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut delay = TooltipDelay::default();
+        let tip = Tip::Toggle {
+            id: 7,
+            hidden: false,
+        };
+        assert_eq!(delay.shown(Some(tip), at(0)), None);
+        assert_eq!(delay.shown(Some(tip), at(499)), None);
+        assert_eq!(delay.shown(Some(tip), at(500)), None, "500 ms is not > 500");
+        assert_eq!(delay.shown(Some(tip), at(501)), Some(tip));
+        // Another row button is another widget: its own wait.
+        let other = Tip::Toggle {
+            id: 8,
+            hidden: true,
+        };
+        assert_eq!(delay.shown(Some(other), at(502)), None);
+        assert_eq!(delay.shown(Some(other), at(1002)), None);
+        assert_eq!(delay.shown(Some(other), at(1003)), Some(other));
+        // Leaving hides it at once; coming back starts over.
+        assert_eq!(delay.shown(None, at(1004)), None);
+        assert_eq!(delay.shown(Some(tip), at(1005)), None);
+        assert_eq!(delay.shown(Some(tip), at(1505)), None);
+        assert_eq!(delay.shown(Some(tip), at(1506)), Some(tip));
+    }
+
+    /// `AbstractSelectionList.scrollBarX`: the bar's column is the rows' right
+    /// edge (220 wide, centred) plus `scrollbarWidth` (6) and 2. It shows only
+    /// when the content overflows the list's height.
+    #[test]
+    fn the_list_scrollbar_sits_right_of_the_rows() {
+        assert_eq!(scrollbar_x(427.0), 331.0);
+        assert_eq!(scrollbar_x(854.0), 545.0);
+        assert!(max_scroll(240.0, 10) > 0.0);
+        assert_eq!(max_scroll(1000.0, 2), 0.0);
+    }
+
+    /// `SocialInteractionsScreen.mouseClicked` gives the widgets the click
+    /// before the list: a click inside the search box is the box's own.
+    #[test]
+    fn a_click_in_the_search_box_is_the_boxes_own() {
+        let size = (427.0, 240.0);
+        let view = SocialView::default();
+        let [x, y, w, h] = search_box(size.0);
+        // Inside the box the click is the box's, at both corners.
+        assert_eq!(
+            click_kind(size, (x + 1.0, y + 1.0), &view),
+            Some(Click::Search)
+        );
+        assert_eq!(
+            click_kind(size, (x + w - 0.5, y + h - 0.5), &view),
+            Some(Click::Search)
+        );
+        // Left of it and just below it the box has no claim.
+        assert_eq!(click_kind(size, (x - 1.0, y + 1.0), &view), None);
+        assert_eq!(click_kind(size, (x + 1.0, y + h), &view), None);
+        // And the list keeps its own buttons: Done is not the box's click.
+        let [dx, dy, dw, dh] = done(size.0, size.1);
+        assert_eq!(
+            click_kind(size, (dx + dw / 2.0, dy + dh / 2.0), &view),
+            Some(Click::Action(Action::Done))
+        );
     }
 }

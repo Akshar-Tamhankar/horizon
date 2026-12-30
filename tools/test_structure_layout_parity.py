@@ -13,13 +13,13 @@ bounding box, in saved order. Other pieces (shipwrecks, ruined portals, desert p
 horizontal box: their height is settled when they are placed, after the start is created, and the oracle
 saved them placed.
 
-The oracle's game is 1.21.1 and Horizon's 26.3. KNOWN lists the starts where 26.3 itself differs from
-1.21.1, each checked against 26.3 vanilla (VanillaChunkGenerationOracle's `scan`, HORIZON_PIECES=1), whose
-pieces equal Horizon's there; they are reported, not failed.
+The oracle's game is 1.21.1 and Horizon uses the pinned game. KNOWN lists the starts where the pinned
+vanilla differs from 1.21.1, each checked against pinned vanilla (VanillaChunkGenerationOracle's `scan`,
+HORIZON_PIECES=1), whose pieces equal Horizon's there; they are reported, not failed.
 
 Mod profiles compare the mod world's `pieces` instead, through the path players' packs take: the mod jars
 (`.local/structure-oracle/jars/`, or HORIZON_STRUCTURE_JARS) are carried by `horizon-port-pack carry` into
-a fresh work folder, and an overlay of the 26.3 resources adds the carried structures, sets, pools,
+a fresh work folder, and an overlay of the pinned resources adds the carried structures, sets, pools,
 processor lists, biome tags and templates. The jars are the player's; nothing of them enters the
 repository. A profile whose oracle run added a data pack of the spec team's own (`lithostitched-probe`)
 carries that pack as one more mod, built at run time from the oracle's profile file
@@ -83,12 +83,12 @@ PROFILES = {
 }
 BUNDLES = {'structure': 'structures', 'structure_set': 'structure_sets', 'template_pool': 'template_pools',
            'processor_list': 'processor_lists'}
-# (profile, seed, structure id, start chunk x, z) -> how 26.3 vanilla differs from 1.21.1 there.
-TRIAL_CHAMBERS = '26.3 vanilla lays it out as Horizon does, unlike 1.21.1'
-SULFUR_CAVES = "the start is in 26.3's sulfur_caves, a biome the mod's 1.21.1 tag cannot list"
-RUINED_PORTAL = "26.3 vanilla's portal is Horizon's; 1.21.1 picked another"
+# (profile, seed, structure id, start chunk x, z) -> how pinned vanilla differs from 1.21.1 there.
+TRIAL_CHAMBERS = 'pinned vanilla lays it out as Horizon does, unlike 1.21.1'
+SULFUR_CAVES = "the start is in pinned vanilla's sulfur_caves, a biome the mod's 1.21.1 tag cannot list"
+RUINED_PORTAL = "pinned vanilla's portal is Horizon's; 1.21.1 picked another"
 KNOWN = {
-    ('lithostitched', 1234, 'minecraft:village_plains', -24, 47): 'no start in 26.3 vanilla (nor in Horizon)',
+    ('lithostitched', 1234, 'minecraft:village_plains', -24, 47): 'no start in pinned vanilla (nor in Horizon)',
     ('lithostitched', 1234, 'minecraft:ruined_portal', -16, 51): RUINED_PORTAL,
     ('lithostitched', 42, 'minecraft:ruined_portal', -19, -38): RUINED_PORTAL,
     ('betterdungeons', 1234, 'betterdungeons:small_dungeon', 162, 10): SULFUR_CAVES,
@@ -153,7 +153,7 @@ def carry(profile, mods, carried, packs=None):
                          'census': dict.fromkeys(CENSUS, 0)}}
                for key, jar in mods.items()]
     (work / 'inventory.json').write_text(json.dumps(records))
-    subprocess.run(['cargo', 'run', '--release', '-q', '-p', 'horizon-port-pack', '--', 'carry', str(work),
+    subprocess.run(['cargo', 'run', '--profile', 'fast', '-q', '-p', 'horizon-port-pack-cli', '--', 'carry', str(work),
                     '--resources', str(lab.RESOURCES), *carried], check=True, cwd=lab.ROOT, stdout=subprocess.DEVNULL)
     data = [work / 'mods' / key / 'carry' / 'data' for key in carried]
     if not all(d.is_dir() for d in data):
@@ -162,7 +162,7 @@ def carry(profile, mods, carried, packs=None):
 
 
 def overlay(profile, data_dirs):
-    """The 26.3 resources plus the carried structure data, in a folder the probe reads as its resources."""
+    """The pinned resources plus the carried structure data, in a folder the probe reads as its resources."""
     root = lab.LOCAL / 'structure-layout' / profile / 'resources'
     shutil.rmtree(root, ignore_errors=True)
     worldgen = root / 'worldgen'
@@ -216,9 +216,9 @@ def overlay(profile, data_dirs):
 
 
 def probe_binary():
-    subprocess.run(['cargo', 'build', '--release', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
     name = 'world_probe.exe' if os.name == 'nt' else 'world_probe'
-    return lab.cargo_target() / 'release/examples' / name
+    return lab.cargo_target() / 'fast/examples' / name
 
 
 def horizon_starts(binary, resources, seed, dimension, chunks):

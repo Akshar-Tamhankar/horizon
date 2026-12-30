@@ -1,23 +1,16 @@
-//! What players send from the hub (playhorizon.dev/hub) for the maintainers: bug reports.
-//! roadmap/README.md documents it for Kira and the website.
-//!
-//! - `POST /hub/report`: a bug report, opened at once as a GitHub issue (labels `bug`, `from-website`) in
-//!   the template Kira's `/report` uses (`github`). Kept and tried again by the upkeep if GitHub fails.
-//!
-//! Roadmap suggestions come only from #horizon-ideas posts on Discord (Kira), not from here.
-//!
-//! Stored: reports as their text, for `hub_keep_days`. Never an IP address.
+//! `POST /v1/report` opens game reports as GitHub issues. The upkeep retries failed filings.
+//! Reports stay in the original queue for `hub_keep_days`. Sender addresses are never stored.
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
-use crate::hub::{answer, json_body, refuse};
 use crate::store::Store;
-use crate::{App, github, take, utc_now};
+use crate::{App, game_report, github, json_response, peer, take, utc_now};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS hub_queue (
@@ -25,27 +18,18 @@ CREATE TABLE IF NOT EXISTS hub_queue (
     state TEXT NOT NULL DEFAULT 'new', issue TEXT NOT NULL DEFAULT '', body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hub_queue_kind ON hub_queue (kind, state, id);
+-- A report the server was filing when it stopped (Store::claim) is filed again.
+UPDATE hub_queue SET state = 'new' WHERE kind = 'game' AND state = 'filing';
 ";
 
 /// Days the upkeep keeps trying to open a report's issue.
 const RETRY_DAYS: u32 = 7;
 
-/// A field's rules: its name, whether it is needed, its length in characters, whether it may hold lines.
-struct Field(&'static str, bool, std::ops::RangeInclusive<usize>, bool);
-
-/// A bug report: the `#horizon-bugs` template's fields.
-const REPORT: &[Field] = &[
-    Field("title", true, 5..=120, false),
-    Field("did", true, 3..=2000, true),
-    Field("happened", true, 3..=2000, true),
-    Field("expected", true, 3..=2000, true),
-    Field("version", false, 0..=60, false),
-    Field("system", true, 3..=200, false),
-    Field("name", false, 0..=64, false),
-];
+/// A game report awaiting an issue, with its row id and fields.
+type UnfiledReport = (i64, Map<String, Value>);
 
 /// Text as stored: no control characters but line breaks (where allowed), trimmed.
-fn clean(text: &str, lines: bool) -> String {
+pub(crate) fn clean(text: &str, lines: bool) -> String {
     let text = text.replace("\r\n", "\n");
     let kept: String = text
         .chars()
@@ -55,83 +39,67 @@ fn clean(text: &str, lines: bool) -> String {
     kept.trim().to_owned()
 }
 
-/// The request's fields checked against `rules`: the cleaned object, or what is wrong.
-fn fields(body: &Value, rules: &[Field]) -> Result<Map<String, Value>, String> {
-    let object = body.as_object().ok_or("send a JSON object")?;
-    let mut out = Map::new();
-    for Field(name, needed, length, lines) in rules {
-        let text = match object.get(*name) {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => clean(s, *lines),
-            Some(_) => return Err(format!("{name} is text")),
-        };
-        if text.is_empty() && !needed {
-            continue;
-        }
-        if !length.contains(&text.chars().count()) {
-            return Err(format!(
-                "{name}: {} to {} characters",
-                length.start(),
-                length.end()
-            ));
-        }
-        out.insert((*name).to_owned(), Value::String(text));
-    }
-    Ok(out)
+fn queued_on(db: &Connection, day: u32) -> rusqlite::Result<u32> {
+    db.query_row(
+        "SELECT count(*) FROM hub_queue WHERE kind = ?1 AND day = ?2",
+        params![game_report::KIND, day],
+        |r| r.get(0),
+    )
+}
+
+fn find_same(
+    db: &Connection,
+    since: u32,
+    body: &str,
+) -> rusqlite::Result<Option<(i64, Option<String>)>> {
+    db.query_row(
+        "SELECT id, NULLIF(issue, '') FROM hub_queue WHERE kind = ?1 AND body = ?2 AND day >= ?3 LIMIT 1",
+        params![game_report::KIND, body, since],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn insert_report(db: &Connection, day: u32, body: &str) -> rusqlite::Result<i64> {
+    db.execute(
+        "INSERT INTO hub_queue (kind, day, created, body) VALUES (?1, ?2, ?3, ?4)",
+        params![game_report::KIND, day, utc_now(), body],
+    )?;
+    Ok(db.last_insert_rowid())
 }
 
 impl Store {
-    /// How many entries of `kind` came in on `day`.
-    pub fn queued_on(&self, kind: &str, day: u32) -> rusqlite::Result<u32> {
-        self.db.query_row(
-            "SELECT count(*) FROM hub_queue WHERE kind = ?1 AND day = ?2",
-            params![kind, day],
-            |r| r.get(0),
-        )
-    }
-
-    /// Queues an entry: its id, and its issue when the same text already came in since `since` and was
-    /// opened (a double click, a form sent twice).
-    pub fn enqueue(
-        &mut self,
-        kind: &str,
-        day: u32,
-        since: u32,
-        body: &Map<String, Value>,
-    ) -> rusqlite::Result<(i64, Option<String>)> {
-        let body = Value::Object(body.clone()).to_string();
-        let same = self
-            .db
-            .prepare(
-                "SELECT id, issue FROM hub_queue WHERE kind = ?1 AND body = ?2 AND day >= ?3 LIMIT 1",
-            )?
-            .query_row(params![kind, body, since], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            });
-        match same {
-            Ok((id, issue)) => return Ok((id, Some(issue).filter(|i| !i.is_empty()))),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {}
-            Err(e) => return Err(e),
-        }
-        self.db.execute(
-            "INSERT INTO hub_queue (kind, day, created, body) VALUES (?1, ?2, ?3, ?4)",
-            params![kind, day, utc_now(), body],
-        )?;
-        Ok((self.db.last_insert_rowid(), None))
-    }
-
-    /// Reports whose issue isn't open yet, from `since` on: id and fields.
-    pub fn unfiled(&self, since: u32) -> rusqlite::Result<Vec<(i64, Map<String, Value>)>> {
+    /// Older databases can also contain website reports. Only retry reports from the game.
+    fn unfiled(&self, since: u32) -> rusqlite::Result<Vec<UnfiledReport>> {
         let mut statement = self.db.prepare(
-            "SELECT id, body FROM hub_queue WHERE kind = 'report' AND state = 'new' AND day >= ?1 ORDER BY id",
+            "SELECT id, body FROM hub_queue WHERE kind = ?1 AND state = 'new' AND day >= ?2 ORDER BY id",
         )?;
-        let rows = statement.query_map([since], |r| {
+        let rows = statement.query_map(params![game_report::KIND, since], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
             ))
         })?;
         rows.collect()
+    }
+
+    /// Takes a report for filing: true for exactly one caller, while it is `new`. A second identical
+    /// request (a double click) finds the row with no issue yet while the first waits on GitHub, and
+    /// the upkeep looks at the same `new` rows; without the claim each opened an issue of its own.
+    pub fn claim(&mut self, id: i64) -> rusqlite::Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE hub_queue SET state = 'filing' WHERE id = ?1 AND state = 'new'",
+            [id],
+        )? == 1)
+    }
+
+    /// Gives a claimed report back after GitHub refused it, for the upkeep to try again.
+    pub fn release(&mut self, id: i64) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE hub_queue SET state = 'new' WHERE id = ?1 AND state = 'filing'",
+            [id],
+        )?;
+        Ok(())
     }
 
     /// Marks a report as opened: `issue` is its URL.
@@ -147,7 +115,7 @@ impl Store {
     /// go.
     pub fn expire_queue(&mut self, oldest_day: u32, retry_from: u32) -> rusqlite::Result<usize> {
         self.db.execute(
-            "UPDATE hub_queue SET state = 'failed' WHERE kind = 'report' AND state = 'new' AND day < ?1",
+            "UPDATE hub_queue SET state = 'failed' WHERE kind IN ('report', 'game') AND state = 'new' AND day < ?1",
             [retry_from],
         )?;
         self.db
@@ -156,36 +124,97 @@ impl Store {
 }
 
 impl App {
-    /// The same for bug reports, a much smaller bucket.
-    fn allow_post(&self, req: &Request) -> bool {
-        take(
-            &self.hub_post_buckets,
-            self.config.hub_posts_per_hour,
-            self.hashed(req),
-        )
+    /// Keep the cap checks and insertion together. Only a committed new row spends
+    /// address quota; neither a duplicate nor a failed write needs a refund.
+    fn queue_report(
+        &self,
+        address: u64,
+        fields: &Map<String, Value>,
+    ) -> Result<(i64, Option<String>), QueueError> {
+        let body = serde_json::to_string(fields).expect("JSON fields with string keys");
+        let mut store = self.store();
+        let today = (self.today)();
+        let tx = store.db.transaction()?;
+        if queued_on(&tx, today)? >= self.config.game_reports_per_day {
+            return Err(QueueError::Everyone);
+        }
+        if let Some(same) = find_same(&tx, today.saturating_sub(1), &body)? {
+            return Ok(same);
+        }
+        let mut sent = self.reports_sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.roll(today);
+        let count = sent.counts.get(&address).copied();
+        if count.unwrap_or(0) >= self.config.reports_per_address_per_day
+            || (count.is_none() && sent.counts.len() >= crate::MAX_BUCKETS)
+        {
+            return Err(QueueError::Address);
+        }
+        let id = insert_report(&tx, today, &body)?;
+        tx.commit()?;
+        *sent.counts.entry(address).or_default() += 1;
+        Ok((id, None))
+    }
+
+    /// Forgets the report counts of earlier days (`maintain`).
+    pub(crate) fn forget_reports_sent(&self) {
+        let today = (self.today)();
+        self.reports_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .roll(today);
     }
 
     /// Opens the reports whose issue isn't open yet (the upkeep calls it off the async workers; it blocks).
-    /// Stops at the first failure: GitHub is down or the token is wrong, the next round tries again.
+    /// Skip individual claim errors, but stop on a GitHub failure until the next round.
     pub fn file_pending(&self) {
         let Some(filer) = &self.filer else { return };
         let since = (self.today)().saturating_sub(RETRY_DAYS);
-        let pending = self.store().unfiled(since).unwrap_or_default();
+        let pending = match self.store().unfiled(since) {
+            Ok(pending) => pending,
+            Err(e) => {
+                eprintln!("horizon-telemetry-server: could not read pending reports: {e}");
+                return;
+            }
+        };
         for (id, fields) in pending {
-            match filer(&github::issue(&fields)) {
-                Ok(url) => self.mark_filed(id, &url),
-                Err(e) => {
-                    eprintln!("horizon-telemetry-server: report {id} still not opened: {e}");
-                    return;
-                }
+            if let Filing::Failed = self.file_report(filer.as_ref(), id, &fields) {
+                return;
             }
         }
     }
 
-    fn mark_filed(&self, id: i64, url: &str) {
-        let marked = self.store().filed(id, url);
-        if let Err(e) = marked {
-            eprintln!("horizon-telemetry-server: report {id} opened as {url}, not marked: {e}");
+    /// The blocking job owns the claim through settlement, even if its HTTP waiter
+    /// goes away. The store is unlocked while GitHub answers.
+    fn file_report(&self, filer: &github::Filer, id: i64, fields: &Map<String, Value>) -> Filing {
+        match self.store().claim(id) {
+            Ok(true) => {}
+            Ok(false) => return Filing::Skipped,
+            Err(e) => {
+                eprintln!("horizon-telemetry-server: could not claim report {id}: {e}");
+                return Filing::Skipped;
+            }
+        }
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            filer(&game_report::issue(fields))
+        }))
+        .unwrap_or_else(|_| Err("issue filer panicked".into()));
+        match opened {
+            Ok(url) => {
+                // Never release a successful filing, even if SQLite failed to record it.
+                if let Err(e) = self.store().filed(id, &url) {
+                    eprintln!(
+                        "horizon-telemetry-server: report {id} opened as {url}, not marked: {e}"
+                    );
+                }
+                Filing::Opened(url)
+            }
+            Err(e) => {
+                eprintln!("horizon-telemetry-server: report {id} not opened yet: {e}");
+                if let Err(e) = self.store().release(id) {
+                    eprintln!("horizon-telemetry-server: could not release report {id}: {e}");
+                }
+                Filing::Failed
+            }
         }
     }
 
@@ -200,59 +229,65 @@ impl App {
     }
 }
 
-/// What `receive` keeps: the entry's id, its issue if already opened, its fields.
-type Received = (i64, Option<String>, Map<String, Value>);
+/// Reports queued today, by hashed address. Only one day's counts are held: rolling
+/// to a new day clears them, so stale days never share the map with today's.
+#[derive(Default)]
+pub(crate) struct ReportsSent {
+    day: u32,
+    counts: std::collections::HashMap<u64, u32>,
+}
 
-/// Checks a report and queues it.
-async fn receive(
-    app: &Arc<App>,
-    req: Request,
-    kind: &str,
-    rules: &[Field],
-    per_day: u32,
-) -> Result<Received, Box<Response>> {
-    let no = |code: StatusCode, message: &str| Box::new(refuse(app, code, message));
-    if !app.allow_post(&req) {
-        return Err(no(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
-    }
-    let body = json_body(req)
-        .await
-        .map_err(|e| no(StatusCode::BAD_REQUEST, e))?;
-    // The form's hidden field, which people leave empty and form-filling bots don't: thanked, dropped.
-    if body["website"].as_str().is_some_and(|s| !s.is_empty()) {
-        let thanks = answer(app, StatusCode::ACCEPTED, json!({ "id": 0 }));
-        return Err(Box::new(thanks));
-    }
-    let entry = fields(&body, rules).map_err(|e| no(StatusCode::BAD_REQUEST, &e))?;
-    let today = (app.today)();
-    // The day's count and the queueing, on the blocking pool (crate::blocking), under one lock.
-    let (kind_owned, queued) = (kind.to_owned(), entry.clone());
-    let stored = crate::blocking(app, move |app| {
-        let mut store = app.store();
-        if store.queued_on(&kind_owned, today).unwrap_or(u32::MAX) >= per_day {
-            return None;
-        }
-        Some(store.enqueue(&kind_owned, today, today.saturating_sub(1), &queued))
-    })
-    .await
-    .map_err(|_| no(StatusCode::SERVICE_UNAVAILABLE, "try again later"))?;
-    let Some(stored) = stored else {
-        let full = "too many today: please try again tomorrow";
-        return Err(no(StatusCode::SERVICE_UNAVAILABLE, full));
-    };
-    match stored {
-        Ok((id, issue)) => Ok((id, issue, entry)),
-        Err(e) => {
-            eprintln!("horizon-telemetry-server: could not queue a {kind}: {e}");
-            Err(no(StatusCode::SERVICE_UNAVAILABLE, "try again later"))
+impl ReportsSent {
+    fn roll(&mut self, today: u32) {
+        if self.day != today {
+            self.day = today;
+            self.counts.clear();
         }
     }
 }
 
-/// `POST /hub/report` `{"title", "did", "happened", "expected", "version"?, "system", "name"?}`: 201
-/// `{"id", "issue"}` once the issue is open, 202 `{"id", "issue": null}` when GitHub failed and the upkeep
-/// will try again; 503 when reports are off (no GitHub token).
-pub async fn report(State(app): State<Arc<App>>, req: Request) -> Response {
+enum Filing {
+    Opened(String),
+    Skipped,
+    Failed,
+}
+
+enum QueueError {
+    Everyone,
+    Address,
+    Storage(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for QueueError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+fn answer(app: &App, code: StatusCode, body: Value) -> Response {
+    let mut response = json_response(app, body.to_string(), 0);
+    *response.status_mut() = code;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn refuse(app: &App, code: StatusCode, message: &str) -> Response {
+    answer(app, code, json!({ "error": message }))
+}
+
+/// The request's JSON, up to the game report limit.
+async fn json_body(req: Request) -> Result<Value, &'static str> {
+    let bytes = axum::body::to_bytes(req.into_body(), game_report::MAX_BODY)
+        .await
+        .map_err(|_| "too large")?;
+    serde_json::from_slice(&bytes).map_err(|_| "send JSON")
+}
+
+/// `POST /v1/report` returns 201 with the issue URL, 202 while filing is pending,
+/// or 503 if reports are disabled.
+pub async fn game(State(app): State<Arc<App>>, req: Request) -> Response {
     let Some(filer) = app.filer.clone() else {
         return refuse(
             &app,
@@ -260,36 +295,57 @@ pub async fn report(State(app): State<Arc<App>>, req: Request) -> Response {
             "reports are closed here: use GitHub or Discord",
         );
     };
-    let per_day = app.config.hub_reports_per_day;
-    let (id, issue, fields) = match receive(&app, req, "report", REPORT, per_day).await {
-        Ok(received) => received,
-        Err(response) => return *response,
-    };
-    if let Some(issue) = issue {
-        return answer(
-            &app,
-            StatusCode::CREATED,
-            json!({ "id": id, "issue": issue }),
-        );
+    let address = app
+        .report_key
+        .hash_one(app.client(req.headers(), peer(&req)));
+    if !take(&app.report_buckets, app.config.hub_posts_per_hour, address) {
+        return refuse(&app, StatusCode::TOO_MANY_REQUESTS, "too many requests");
     }
-    let opened = tokio::task::spawn_blocking(move || filer(&github::issue(&fields)))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|opened| opened);
-    match opened {
-        Ok(url) => {
-            let marked = url.clone();
-            // A failure here only logs (mark_filed): the issue is open either way.
-            let _ = crate::blocking(&app, move |app| app.mark_filed(id, &marked)).await;
-            answer(&app, StatusCode::CREATED, json!({ "id": id, "issue": url }))
+    let body = match json_body(req).await {
+        Ok(body) => body,
+        Err(e) => return refuse(&app, StatusCode::BAD_REQUEST, e),
+    };
+    // Keep the existing spam filter. The game never sends this field.
+    if body["website"].as_str().is_some_and(|s| !s.is_empty()) {
+        return answer(&app, StatusCode::ACCEPTED, json!({ "id": 0 }));
+    }
+    let fields = match game_report::check(&body) {
+        Ok(fields) => fields,
+        Err(e) => return refuse(&app, StatusCode::BAD_REQUEST, &e),
+    };
+    let result = crate::blocking(&app, move |app| {
+        let (id, mut issue) = app.queue_report(address, &fields)?;
+        if issue.is_none()
+            && let Filing::Opened(url) = app.file_report(filer.as_ref(), id, &fields)
+        {
+            issue = Some(url);
         }
-        Err(e) => {
-            eprintln!("horizon-telemetry-server: report {id} not opened yet: {e}");
-            answer(
-                &app,
-                StatusCode::ACCEPTED,
-                json!({ "id": id, "issue": null }),
-            )
+        Ok((id, issue))
+    })
+    .await;
+    match result {
+        Ok(Ok((id, issue))) => {
+            let code = if issue.is_some() {
+                StatusCode::CREATED
+            } else {
+                StatusCode::ACCEPTED
+            };
+            answer(&app, code, json!({ "id": id, "issue": issue }))
         }
+        Ok(Err(QueueError::Everyone)) => refuse(
+            &app,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many today: please try again tomorrow",
+        ),
+        Ok(Err(QueueError::Address)) => refuse(
+            &app,
+            StatusCode::TOO_MANY_REQUESTS,
+            "you have sent the reports one address may send today: please try again tomorrow",
+        ),
+        Ok(Err(QueueError::Storage(e))) => {
+            eprintln!("horizon-telemetry-server: could not store a game report: {e}");
+            refuse(&app, StatusCode::SERVICE_UNAVAILABLE, "try again later")
+        }
+        Err(_) => refuse(&app, StatusCode::SERVICE_UNAVAILABLE, "try again later"),
     }
 }

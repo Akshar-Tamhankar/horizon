@@ -1,5 +1,5 @@
 //! The whole submission against a mock GitHub: sign in, submit the sample
-//! signed mod (`crates/horizon-mods/tests/index`), and what lands on GitHub;
+//! signed mod (`crates/horizon-mod-package/tests/index`), and what lands on GitHub;
 //! then what is refused. Then ratings: who may rate what, and what is shown.
 use axum::{
     Json, Router,
@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use horizon_mod_registry::{App, Config, github, router};
-use horizon_mods::index::registry::Entry;
+use horizon_platform::mod_package::index::registry::Entry;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::{
@@ -21,7 +21,7 @@ use std::{
 use tower::ServiceExt;
 
 const PUBLIC: &str = "https://playhorizon.test";
-const HMOD_SHA: &str = "e1135345692f6dd8fd4c51920151944b82333e17049c9bb7d756f27b8deefc53";
+const HMOD_SHA: &str = "f891bde88f4b841fd35c4f3305bc8904b671ebe9d5ad28d5aecc57e8b23fc3ce";
 
 #[derive(Default)]
 struct Mock {
@@ -42,6 +42,8 @@ struct Mock {
     slow_pull: Option<std::time::Duration>,
     /// Branches moved back to main.
     resets: Vec<String>,
+    /// Every request GitHub got, as "METHOD path".
+    requests: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Mock>>;
@@ -184,6 +186,16 @@ async fn mock_github() -> (String, Shared) {
                 Json(json!([]))
             }),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            |State(s): State<Shared>, request: Request<Body>, next: axum::middleware::Next| async move {
+                s.lock()
+                    .unwrap()
+                    .requests
+                    .push(format!("{} {}", request.method(), request.uri().path()));
+                next.run(request).await
+            },
+        ))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -192,7 +204,11 @@ async fn mock_github() -> (String, Shared) {
 }
 
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../horizon-mods/tests/index")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../horizon-mod-package/tests/index")
+}
+
+fn coords_hud() -> Vec<u8> {
+    std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap()
 }
 
 struct Client {
@@ -403,7 +419,7 @@ async fn setup_keyed(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_submission_becomes_a_pull_request() {
     let (mut client, mock) = setup().await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     // Not signed in.
     let (status, _) = client.submit("x", &form(), &file).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -435,7 +451,10 @@ async fn a_submission_becomes_a_pull_request() {
             "{body}"
         );
         assert!(body.contains("/mods/submit) by @alice."), "{body}");
-        assert!(body.contains("may draw text on your screen"), "{body}");
+        assert!(
+            body.contains("may add blocks, items, mob effects"),
+            "{body}"
+        );
     }
     // The same version again: its pull request is open.
     let (status, json) = client.submit(&csrf, &form(), &file).await;
@@ -497,7 +516,7 @@ async fn update(
         .unwrap()
         .main
         .insert("mods/coords_hud.toml".into(), main);
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     // An update uploads no image: an owner's version alone.
     client.images.clear();
@@ -545,7 +564,7 @@ async fn everything_else_waits_for_a_reviewer() {
     };
     // A new project, not an update (alice isn't in a missing entry's owners).
     let (mut client, mock) = setup().await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     client.submit(&csrf, &form(), &file).await;
     {
@@ -567,6 +586,18 @@ async fn everything_else_waits_for_a_reviewer() {
     let (body, labels) = update(
         published("alice", true),
         |f| f["categories"] = json!(["utility", "mobs"]),
+        Some(UPDATE_KEY),
+    )
+    .await;
+    unsigned(&body, &labels);
+    // Removing screenshots is a page change even when no image is uploaded.
+    let (body, labels) = update(
+        with_screenshots(),
+        |f| {
+            f["screenshots"] = json!([]);
+            f.as_object_mut().unwrap().remove("key");
+            f.as_object_mut().unwrap().remove("signature");
+        },
         Some(UPDATE_KEY),
     )
     .await;
@@ -608,7 +639,7 @@ async fn a_reclaimed_login_is_not_the_owner() {
         "mods/coords_hud.toml".into(),
         published_with_ids("alice", true, &[99]),
     );
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     let (status, json) = client.submit(&csrf, &form(), &file).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
@@ -636,7 +667,7 @@ async fn a_renamed_owner_keeps_publishing_by_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_form_refuses() {
     let (mut client, mock) = setup().await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     let refused = |status: StatusCode, json: &Value, part: &str| {
         assert!(
@@ -652,11 +683,15 @@ async fn what_the_form_refuses() {
     refused(status, &json, "the file's id is \"coords_hud\"");
     // A broken signature.
     let mut f = form();
-    f["signature"] = json!(
-        std::fs::read_to_string(fixtures().join("coords_hud-0.1.0.hmod.minisig"))
-            .unwrap()
-            .replace("RUTV", "RUTW")
-    );
+    let signature =
+        std::fs::read_to_string(fixtures().join("coords_hud-0.1.0.hmod.minisig")).unwrap();
+    let mut lines: Vec<_> = signature.lines().map(str::to_owned).collect();
+    let mut bytes = STANDARD.decode(&lines[1]).unwrap();
+    bytes[10] ^= 1;
+    lines[1] = STANDARD.encode(bytes);
+    let broken = lines.join("\n");
+    assert_ne!(broken, signature.trim_end());
+    f["signature"] = json!(broken);
     let (status, json) = client.submit(&csrf, &f, &file).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     // A shader pack runs the game's own check: a mod's file isn't one.
@@ -689,7 +724,7 @@ async fn what_the_form_refuses() {
     let (status, ..) = client.send(request).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     // Too big: past the file's own limit, and past the whole body's.
-    let max = horizon_mods::index::MAX_FILE as usize;
+    let max = horizon_platform::mod_package::index::MAX_FILE as usize;
     for size in [max + 1, max + (200 << 10)] {
         let (status, json) = client.submit(&csrf, &form(), &vec![0; size]).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{size}: {json}");
@@ -702,6 +737,56 @@ async fn what_the_form_refuses() {
     );
 }
 
+/// The page's text is refused where it passes its limit, not once all of it is held: an upload
+/// that breaks off after that point would otherwise be told only that it broke off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_text_over_the_limit_is_refused_where_it_passes_it() {
+    use std::io::{Read, Write};
+    let (mut client, mock) = setup().await;
+    let csrf = client.sign_in().await;
+    let cookie = client.cookie_header();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, client.app).await.unwrap() });
+    // How an upload whose text is `size` spaces is answered, sent as a slow line would.
+    let submit = |size: usize, end: &'static str| {
+        let (csrf, cookie) = (csrf.clone(), cookie.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut body =
+                b"--x\r\nContent-Disposition: form-data; name=\"entry\"\r\n\r\n".to_vec();
+            body.resize(body.len() + size, b' ');
+            body.extend_from_slice(end.as_bytes());
+            let mut stream = std::net::TcpStream::connect(at).unwrap();
+            write!(
+                stream,
+                "POST /api/mods/submit HTTP/1.1\r\nHost: x\r\nConnection: close\r\nOrigin: {PUBLIC}\r\nCookie: {cookie}\r\nX-Csrf-Token: {csrf}\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            for part in body.chunks(8 << 10) {
+                stream.write_all(part).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        })
+    };
+    let too_long = "the page's text is too long";
+    for (size, end, expected) in [
+        (64 << 10, "\r\n--x--\r\n", "EOF while parsing"),
+        ((64 << 10) + 1, "\r\n--x--\r\n", too_long),
+        (64 << 10, "", "incomplete data"),
+        (512 << 10, "", too_long),
+    ] {
+        let answer = submit(size, end).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400"), "{size}: {answer}");
+        assert!(answer.contains(expected), "{size}: {answer}");
+    }
+    let m = mock.lock().unwrap();
+    assert!(m.assets.is_empty() && m.pulls.is_empty());
+}
+
 /// The origin gate in front of a submission, before the sign-in and the
 /// form: how the answer to a request from `origin`.
 /// The mod's file with a symlink beside its files: refused before any kind's
@@ -709,7 +794,7 @@ async fn what_the_form_refuses() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_zip_with_a_symlink_is_refused() {
     let (mut client, _mock) = setup().await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(file)).unwrap();
     zip.add_symlink(
         "assets/link",
@@ -884,7 +969,7 @@ async fn a_slow_github_is_named() {
     let (mut client, mock) =
         setup_with(|gh| gh.call_timeout = std::time::Duration::from_millis(300)).await;
     mock.lock().unwrap().slow = Some(std::time::Duration::from_secs(3));
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     let (status, json) = client.submit(&csrf, &form(), &file).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
@@ -933,7 +1018,7 @@ async fn a_refusal_waits_for_the_upload() {
 async fn a_retry_takes_up_its_own_branch() {
     let (mut client, mock) =
         setup_with(|gh| gh.call_timeout = std::time::Duration::from_millis(300)).await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let branch = "submit/coords_hud-0.1.0".to_owned();
     let key = (branch.clone(), "mods/coords_hud.toml".to_owned());
 
@@ -1018,29 +1103,22 @@ async fn a_retry_takes_up_its_own_branch() {
     assert_eq!(mock.lock().unwrap().resets, [branch.as_str()]);
 }
 
-/// A native rewrite (`.hnmod`) of `coords_hud` at `version`.
-fn hnmod(version: &str) -> Vec<u8> {
-    use std::io::Write;
-    let revision = "a".repeat(40);
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default();
-    zip.start_file("horizon-native.json", options).unwrap();
-    let manifest = json!({"schema": 1, "id": "coords_hud", "version": version, "game": "26.3", "horizon": revision, "mixins": "b".repeat(40)});
-    zip.write_all(manifest.to_string().as_bytes()).unwrap();
-    zip.start_file("mixins/coords_hud/horizon-mixin.toml", options)
-        .unwrap();
-    write!(
-        zip,
-        "[mod]\nid = \"coords_hud\"\nversion = \"{version}\"\n[compatibility]\nhorizon_revision = \"{revision}\"\n"
-    )
-    .unwrap();
-    zip.finish().unwrap().into_inner()
+/// A native rewrite (`.hmod`) of `coords_hud` at `version`.
+fn hmod(version: &str) -> Vec<u8> {
+    let manifest = format!(
+        "id = 'coords_hud'\nname = 'Coordinates'\nversion = '{version}'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+        "a".repeat(40),
+        "b".repeat(40)
+    );
+    let files: &[(&str, &[u8])] = &[
+        ("Cargo.toml", b"[package]\nname='coords'\nversion='1'\n"),
+        ("src/lib.rs", b"pub fn hooks() {}"),
+    ];
+    horizon_platform::mod_package::Package::write_files(&manifest, files).unwrap()
 }
 
-/// A WebAssembly mod's entry turns `native-mod` once, by its owner; its
-/// `.hmod` versions stay. No other kind change.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_mod_turns_native_once() {
+async fn a_mod_cannot_turn_native() {
     let (mut client, mock) = setup().await;
     let published = format!(
         "id = \"coords_hud\"\nkind = \"mod\"\nname = \"C\"\nsummary = \"s\"\nowners = [\"Alice\"]\nlicense = \"MIT\"\nsource = \"https://x.test\"\n\n[[versions]]\nversion = \"0.1.0\"\npublished = \"2026-01-01\"\ngame = \"26.3\"\nfile = \"coords_hud-0.1.0.hmod\"\nsha256 = \"{HMOD_SHA}\"\n"
@@ -1048,63 +1126,17 @@ async fn a_mod_turns_native_once() {
     mock.lock()
         .unwrap()
         .main
-        .insert("mods/coords_hud.toml".into(), published.clone());
+        .insert("mods/coords_hud.toml".into(), published);
     let csrf = client.sign_in().await;
     let mut native = form();
     native["kind"] = json!("native-mod");
     native["version"] = json!("0.2.0");
     native["key"] = Value::Null;
     native["signature"] = Value::Null;
-    let file = hnmod("0.2.0");
-
-    // Not by someone who isn't an owner.
-    mock.lock().unwrap().main.insert(
-        "mods/coords_hud.toml".into(),
-        published.replace("\"Alice\"", "\"bob\""),
-    );
-    let (status, json) = client.submit(&csrf, &native, &file).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-
-    mock.lock()
-        .unwrap()
-        .main
-        .insert("mods/coords_hud.toml".into(), published);
-    let (status, json) = client.submit(&csrf, &native, &file).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    let text = {
-        let m = mock.lock().unwrap();
-        let (text, _, replaced) = &m.commits[&(
-            "submit/coords_hud-0.2.0".into(),
-            "mods/coords_hud.toml".into(),
-        )];
-        assert_eq!(replaced.as_deref(), Some("blob1"));
-        assert!(m.assets[0].0.ends_with(".hnmod"), "{:?}", m.assets);
-        let body = m.pulls[0]["body"].as_str().unwrap();
-        assert!(body.contains("(native-mod, update: turns native"), "{body}");
-        // Reviewed by hand: never merged as an owner update.
-        assert!(
-            !body.contains("owner-update") && m.labels.is_empty(),
-            "{body}"
-        );
-        text.clone()
-    };
-    let entry: Entry = toml::from_str(&text).unwrap();
-    assert_eq!(entry.kind.name(), "native-mod");
-    let files: Vec<&str> = entry.versions.iter().map(|v| v.file.as_str()).collect();
-    assert_eq!(files, ["coords_hud-0.2.0.hnmod", "coords_hud-0.1.0.hmod"]);
-
-    // Once native, never back.
-    mock.lock()
-        .unwrap()
-        .main
-        .insert("mods/coords_hud.toml".into(), text);
-    let wasm = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
-    let (status, json) = client.submit(&csrf, &form(), &wasm).await;
+    let (status, json) = client.submit(&csrf, &native, &hmod("0.2.0")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    assert_eq!(
-        json["error"],
-        "coords_hud is a native-mod, not a mod: a project's kind never changes (only a mod may turn native-mod, once)"
-    );
+    assert_eq!(json["error"], "coords_hud: its kind can't change");
+    assert!(mock.lock().unwrap().pulls.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1136,7 +1168,7 @@ async fn the_registry_follows_no_repository() {
         .unwrap()
         .main
         .insert("mods/coords_hud.toml".into(), main);
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let (status, json) = client.submit(&csrf, &form(), &file).await;
     assert_eq!(status, StatusCode::CONFLICT, "{json}");
     assert!(mock.lock().unwrap().pulls.is_empty());
@@ -1145,7 +1177,7 @@ async fn the_registry_follows_no_repository() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_project_has_a_page_and_its_images_go_in_the_registry() {
     let (mut client, mock) = setup().await;
-    let file = std::fs::read(fixtures().join("coords_hud-0.1.0.hmod")).unwrap();
+    let file = coords_hud();
     let csrf = client.sign_in().await;
     // What a new project lacks, each refused before anything reaches GitHub.
     let refusals = [
@@ -1324,4 +1356,55 @@ async fn an_owner_edits_the_page_without_a_version() {
     let csrf = client.sign_in().await;
     let (status, json) = edit(&mut client, &csrf, |f| f["tags"] = json!(["x"])).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+}
+
+#[tokio::test]
+async fn retired_native_build_routes_return_gone_without_contacting_github() {
+    let (client, mock) = setup().await;
+    for path in ["/api/native-builds", "/api/mods/native-builds"] {
+        for method in ["GET", "POST"] {
+            let response = client
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::from("invalid JSON"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::GONE, "{method} {path}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let message = body["error"].as_str().unwrap().to_lowercase();
+            for expected in ["retired", "build", "locally", "launcher"] {
+                assert!(message.contains(expected), "{method} {path}: {message}");
+            }
+        }
+    }
+    assert!(mock.lock().unwrap().requests.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_a_malformed_id_never_reaches_github() {
+    let (mut client, mock) = setup().await;
+    let csrf = client.sign_in().await;
+    client.images.clear();
+    mock.lock().unwrap().requests.clear();
+    for id in [
+        "../../../../other/repo/contents/x",
+        "%2e%2e/%2e%2e/x",
+        "coords_hud?ref=x",
+        "coords_hud#",
+        "Coords_Hud",
+        "",
+    ] {
+        let (status, json) = edit(&mut client, &csrf, |f| f["id"] = json!(id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id:?}: {json}");
+    }
+    let m = mock.lock().unwrap();
+    assert!(m.requests.is_empty(), "{:?}", m.requests);
+    assert!(m.branches.is_empty());
 }

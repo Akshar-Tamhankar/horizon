@@ -4,33 +4,6 @@ use horizon_core::{
     geometry::{Aabb, Axis, Vec3, VoxelShape},
     position::{BlockPos, ChunkPos},
 };
-use horizon_world::{
-    block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
-    block_collision_scan::{BlockCollisionScan, BlockCollisionWorld, CollisionScanError},
-    collision::CachedCollisionRegistry,
-    collision_context::CollisionContext,
-    dynamic_support::DynamicSupportWorld,
-    edge_backoff::{EdgeBackoffInput, EdgeBackoffWorld, back_off_from_edge},
-    entity_obstruction::EntityIdentity,
-    fluid::FluidState,
-    fluid_occupancy::{FluidOccupancyWorld, FluidPresence},
-    free_space::offset_is_free,
-    heightmap::HeightmapState,
-    liquid_collision::LiquidCollisionWorld,
-    nbt::{self, Limits},
-    powder_snow_collision::{PowderSnowEntity, PowderSnowWorld},
-    registry::{BlockRegistry, BlockStateId},
-    registry_collision_scan::{CollisionChunks, RegistryCollisionWorld},
-    suffocation::{SuffocationDefinition, SuffocationRegistry},
-    world_movement::{
-        CollisionCheckRequest, EntityMovementWorld, MovementRequest, no_world_collision,
-        resolve_world_movement,
-    },
-    worldgen::{
-        tags::TagDefinitions,
-        terrain::{TerrainBlockStates, TerrainChunk},
-    },
-};
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -40,6 +13,35 @@ use std::{
     path::Path,
     rc::Rc,
     sync::Arc,
+};
+use {
+    horizon_core::{nbt, nbt::Limits},
+    horizon_world::{
+        block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
+        block_collision_scan::{BlockCollisionScan, BlockCollisionWorld, CollisionScanError},
+        collision::CachedCollisionRegistry,
+        collision_context::CollisionContext,
+        dynamic_support::DynamicSupportWorld,
+        edge_backoff::{EdgeBackoffInput, EdgeBackoffWorld, back_off_from_edge},
+        entity_obstruction::EntityIdentity,
+        fluid::FluidState,
+        fluid_occupancy::{FluidOccupancyWorld, FluidPresence},
+        free_space::offset_is_free,
+        heightmap::HeightmapState,
+        liquid_collision::LiquidCollisionWorld,
+        powder_snow_collision::{PowderSnowEntity, PowderSnowWorld},
+        registry::{BlockRegistry, BlockStateId},
+        registry_collision_scan::{CollisionChunks, RegistryCollisionWorld},
+        suffocation::{SuffocationDefinition, SuffocationRegistry},
+        world_movement::{
+            CollisionCheckRequest, EntityMovementWorld, MovementRequest, no_world_collision,
+            resolve_world_movement,
+        },
+        worldgen::{
+            tags::TagDefinitions,
+            terrain::{TerrainBlockStates, TerrainChunk},
+        },
+    },
 };
 fn number(v: &Value) -> f64 {
     f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
@@ -133,9 +135,9 @@ struct MovementShapes {
     entities: Vec<VoxelShape>,
     border: Option<VoxelShape>,
 }
-struct World<'r> {
+struct World {
     movement: Option<MovementShapes>,
-    chunks: BTreeMap<(i32, i32), (TerrainChunk<'r, Properties>, Entities)>,
+    chunks: BTreeMap<(i32, i32), (TerrainChunk<Properties>, Entities)>,
     global: Entities,
     trace: SharedTrace,
 }
@@ -158,7 +160,7 @@ fn box_shape(v: &Value) -> io::Result<VoxelShape> {
     ))
     .map_err(io::Error::other)
 }
-impl FluidOccupancyWorld for World<'_> {
+impl FluidOccupancyWorld for World {
     type Error = io::Error;
     type Chunk = (i32, i32);
     fn minimum_section_y(&mut self) -> io::Result<i32> {
@@ -183,7 +185,7 @@ impl FluidOccupancyWorld for World<'_> {
         &mut self,
         chunk: Self::Chunk,
         y: i32,
-    ) -> io::Result<&horizon_world::chunk::BlockSection<'_>> {
+    ) -> io::Result<&horizon_world::chunk::BlockSection> {
         self.trace
             .borrow_mut()
             .query(format!("liquid-section {y}"))?;
@@ -201,7 +203,7 @@ impl FluidOccupancyWorld for World<'_> {
         Ok(31)
     }
 }
-impl EntityMovementWorld for World<'_> {
+impl EntityMovementWorld for World {
     type Error = io::Error;
     fn entity_collisions(
         &mut self,
@@ -258,7 +260,7 @@ where
         )
     }
 }
-impl DynamicSupportWorld for World<'_> {
+impl DynamicSupportWorld for World {
     type Error = io::Error;
     fn shulker_is_closed(&mut self, p: [i32; 3]) -> io::Result<Option<bool>> {
         self.global.shulker_is_closed(p)
@@ -267,7 +269,7 @@ impl DynamicSupportWorld for World<'_> {
         self.global.moving_piston_shape(p)
     }
 }
-impl DynamicCollisionWorld for World<'_> {
+impl DynamicCollisionWorld for World {
     fn shulker_collision_state(
         &mut self,
         p: [i32; 3],
@@ -275,7 +277,7 @@ impl DynamicCollisionWorld for World<'_> {
         self.global.shulker_collision_state(p)
     }
 }
-impl LiquidCollisionWorld for World<'_> {
+impl LiquidCollisionWorld for World {
     type Error = io::Error;
     fn entity_liquid_shape(&mut self, _: EntityIdentity) -> io::Result<VoxelShape> {
         panic!("unexpected entity query")
@@ -287,7 +289,7 @@ impl LiquidCollisionWorld for World<'_> {
         panic!("unexpected entity query")
     }
 }
-impl PowderSnowWorld for World<'_> {
+impl PowderSnowWorld for World {
     type Error = io::Error;
     fn powder_snow_entity(&mut self, _: EntityIdentity) -> io::Result<PowderSnowEntity> {
         panic!("unexpected entity query")
@@ -299,7 +301,7 @@ impl PowderSnowWorld for World<'_> {
         panic!("unexpected entity query")
     }
 }
-impl CollisionChunks for World<'_> {
+impl CollisionChunks for World {
     type Chunk = ChunkPos;
     type ChunkWorld = Entities;
     fn collision_chunk(&mut self, p: ChunkPos) -> io::Result<Option<ChunkPos>> {

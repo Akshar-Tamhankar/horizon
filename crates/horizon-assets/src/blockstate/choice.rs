@@ -131,6 +131,40 @@ impl<T> CompiledChoices<T> {
             Choice::Weighted { variants, .. } => variants.first()?,
         })
     }
+    /// Matching part, variant and individual weight, in definition order. A variants root
+    /// has one part. Number only the matching multipart parts, without sampling any of them.
+    pub fn alternatives<'a>(
+        &'a self,
+        selected: &SelectedModels,
+    ) -> impl Iterator<Item = (usize, &'a T, i32)> {
+        let (choices, indices) = match selected {
+            SelectedModels::Variant(index) => (&self.variants, std::slice::from_ref(index)),
+            SelectedModels::Multipart(indices) => (&self.multipart, indices.as_slice()),
+        };
+        indices.iter().enumerate().flat_map(move |(part, &index)| {
+            let (variants, ends): (&[T], &[i32]) = match &choices[index] {
+                Choice::Single(value) => (std::slice::from_ref(value), &[1]),
+                Choice::Weighted { variants, ends, .. } => (variants, ends),
+            };
+            let mut start = 0;
+            variants.iter().zip(ends).map(move |(variant, &end)| {
+                let weight = end - start;
+                start = end;
+                (part, variant, weight)
+            })
+        })
+    }
+    /// Visit all variants of the selected parts without sampling a position's render RNG.
+    pub fn for_each_alternative<'a>(
+        &'a self,
+        selected: &SelectedModels,
+        mut visit: impl FnMut(&'a T),
+    ) {
+        for (_, variant, _) in self.alternatives(selected) {
+            visit(variant);
+        }
+    }
+
     /// Append selected variants without allocating intermediate part lists.
     pub fn collect<'a>(
         &'a self,

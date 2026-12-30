@@ -3,17 +3,22 @@ use horizon_core::{
     geometry::{Aabb, Axis, ShapeOp, Vec3, VoxelShape},
     position::BlockPos,
 };
-use horizon_world::{
-    interaction_shapes::InteractionShapes,
-    nbt::{self, Limits, Tag},
-    registry::{BlockRegistry, BlockStateId},
-    world_ray::{RayBlockMode, RayWorld, clip_with_interaction},
-};
 use serde_json::Value;
 use std::{
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::{
+        nbt,
+        nbt::{Limits, Tag},
+    },
+    horizon_world::{
+        interaction_shapes::InteractionShapes,
+        registry::{BlockRegistry, BlockStateId},
+        world_ray::{RayBlockMode, RayWorld, clip_with_interaction},
+    },
 };
 fn number(v: &Value) -> f64 {
     f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
@@ -34,10 +39,10 @@ fn shape(v: &Value) -> Result<VoxelShape, Box<dyn std::error::Error>> {
     }
     Ok(result)
 }
-struct World<'a, 'r> {
-    shapes: &'a InteractionShapes<'r>,
+struct World<'a> {
+    shapes: &'a InteractionShapes,
 }
-impl RayWorld for World<'_, '_> {
+impl RayWorld for World<'_> {
     type Error = io::Error;
     type Block = BlockStateId;
     type Fluid = ();

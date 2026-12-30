@@ -1,17 +1,19 @@
 //! Immutable block-definition flags and legacy solidity calculated from cached
 //! collision shapes. Replacement with an item/fluid context is separate behavior.
-use crate::{
-    DATA_VERSION,
-    collision::CachedCollisionRegistry,
-    compression::invalid,
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId, BlockTable},
-};
 use horizon_core::geometry::{Direction, ShapeError, ShapeOp, VoxelShape};
 use std::{
     collections::{BTreeMap, HashMap},
     io,
     sync::Arc,
+};
+use {
+    crate::{
+        DATA_VERSION,
+        collision::CachedCollisionRegistry,
+        compression::invalid,
+        registry::{BlockRegistry, BlockStateId, BlockTable},
+    },
+    horizon_core::nbt::Tag,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +97,7 @@ const CAN_OCCLUDE: u8 = 16;
 /// Immutable FULL face-occlusion results, independent of support/collision.
 #[derive(Clone, Debug)]
 pub struct BoundOcclusionFaces {
-    states: Arc<[u8]>,
+    pub(crate) states: Arc<[u8]>,
 }
 impl BoundOcclusionFaces {
     pub fn is_full(&self, state: BlockStateId, direction: Direction) -> io::Result<bool> {
@@ -106,14 +108,14 @@ impl BoundOcclusionFaces {
     }
 }
 
-pub struct BlockPropertiesRegistry<'r> {
-    registry: &'r BlockRegistry,
-    definitions: BTreeMap<String, BlockDefinitionProperties>,
-    states: Arc<[u8]>,
-    occlusion_faces: BoundOcclusionFaces,
+pub struct BlockPropertiesRegistry {
+    pub(crate) registry: BlockRegistry,
+    pub(crate) definitions: BTreeMap<String, BlockDefinitionProperties>,
+    pub(crate) states: Arc<[u8]>,
+    pub(crate) occlusion_faces: BoundOcclusionFaces,
 }
-impl<'r> BlockPropertiesRegistry<'r> {
-    pub fn from_nbt(tag: &Tag, collisions: &CachedCollisionRegistry<'r>) -> io::Result<Self> {
+impl BlockPropertiesRegistry {
+    pub fn from_nbt(tag: &Tag, collisions: &CachedCollisionRegistry) -> io::Result<Self> {
         Self::from_table(
             BlockTable::check(tag, collisions.registry(), "block property")?,
             collisions,
@@ -121,10 +123,10 @@ impl<'r> BlockPropertiesRegistry<'r> {
     }
     pub fn from_table(
         table: BlockTable<'_, '_>,
-        collisions: &CachedCollisionRegistry<'r>,
+        collisions: &CachedCollisionRegistry,
     ) -> io::Result<Self> {
         let registry = collisions.registry();
-        if !std::ptr::eq(table.registry(), registry) {
+        if !table.registry().same_installation(registry) {
             return Err(invalid(
                 "block properties and collisions use other registries",
             ));
@@ -207,7 +209,7 @@ impl<'r> BlockPropertiesRegistry<'r> {
             );
         }
         Ok(Self {
-            registry,
+            registry: registry.clone(),
             definitions,
             states: result.into(),
             occlusion_faces: BoundOcclusionFaces {
@@ -218,8 +220,8 @@ impl<'r> BlockPropertiesRegistry<'r> {
     pub fn bind_occlusion_faces(&self) -> BoundOcclusionFaces {
         self.occlusion_faces.clone()
     }
-    pub fn registry(&self) -> &'r BlockRegistry {
-        self.registry
+    pub fn registry(&self) -> &BlockRegistry {
+        &self.registry
     }
     pub fn definition(&self, name: &str) -> Option<BlockDefinitionProperties> {
         self.definitions.get(name).copied()

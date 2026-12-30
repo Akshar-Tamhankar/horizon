@@ -10,14 +10,16 @@ use horizon_client::{
     mobs::{
         MobTypes,
         data::MobData,
-        spawn_rules::{self, Dimension, Reason, SpawnLevel},
+        spawn_rules::{self, Reason, SpawnLevel},
         spawn_selection::{
             self, Heightmap, MobType as SelectionMobType, NaturalLevel, SpawnCost, StructureAt,
             StructureSpawns, spawn_aabb,
         },
     },
 };
+use horizon_core::LevelKey;
 use horizon_core::random::{LegacyRandom, RandomSource};
+use horizon_world::dimension_type::DimensionFacts;
 use horizon_world::loot::PackOverlay;
 use horizon_world::{chunk::BlockState, registry::BlockStateId};
 use std::{
@@ -28,6 +30,7 @@ use std::{
 };
 
 struct Column<'a> {
+    border: horizon_core::geometry::border::BorderGeometry,
     facts: &'a BlockFacts,
     data: &'a MobData,
     block_tags: &'a HashMap<String, HashSet<String>>,
@@ -43,7 +46,7 @@ struct Column<'a> {
     surface: i32,
     seed: i64,
     peaceful: bool,
-    dimension: Dimension,
+    dimension: &'static DimensionFacts,
     biome: String,
     slime: f32,
     /// A player position and whether it is survival or adventure.
@@ -53,6 +56,10 @@ struct Column<'a> {
     structure_spawns: StructureSpawns,
 }
 impl SpawnLevel for Column<'_> {
+    fn within_world_border(&self, x: i32, z: i32) -> bool {
+        self.border
+            .is_within_bounds(f64::from(x), f64::from(z), 0.0)
+    }
     fn state(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         if x != self.x0 || z != self.z0 {
             return self.air;
@@ -95,7 +102,7 @@ impl SpawnLevel for Column<'_> {
     fn peaceful(&self) -> bool {
         self.peaceful
     }
-    fn dimension(&self) -> Dimension {
+    fn dimension_type(&self) -> &DimensionFacts {
         self.dimension
     }
     fn surface_slime_chance(&self, _: i32, _: i32, _: i32) -> f32 {
@@ -132,7 +139,7 @@ impl NaturalLevel for Column<'_> {
         _x: i32,
         _y: i32,
         _z: i32,
-    ) -> Option<&HashMap<String, Vec<horizon_client::biome::SpawnEntry>>> {
+    ) -> Option<&horizon_client::biome::BiomeSpawns> {
         None
     }
     fn spawn_cost(&self, _entity: &str, _x: i32, _y: i32, _z: i32) -> Option<SpawnCost> {
@@ -140,6 +147,9 @@ impl NaturalLevel for Column<'_> {
     }
     fn creature_probability(&self, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
+    }
+    fn chunk_has_structures(&self, _x: i32, _z: i32) -> bool {
+        false
     }
     fn structures_at(
         &self,
@@ -219,10 +229,14 @@ pub fn main() -> horizon_client::Result<()> {
     );
     let input = fs::read_to_string(args.get(2).ok_or("missing INPUT")?)?;
     let assets = Assets::load(root)?;
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(root, registry)?;
-    let data = MobData::load(root, &facts);
-    let items = Items::tags_only(root, &PackOverlay::NONE)?;
+    let data = MobData::load(
+        &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+        &facts,
+    );
+    let defaults = horizon_world::item_defaults::read(root)?;
+    let items = Items::tags_only(root, &PackOverlay::NONE, &defaults)?;
     let types = MobTypes::load(root)?;
     let mut out = String::new();
     for raw in input.lines() {
@@ -264,6 +278,11 @@ pub fn main() -> horizon_client::Result<()> {
             )
         });
         let level = Column {
+            border: horizon_core::geometry::border::BorderGeometry::new(
+                [get("borderx", "0").parse()?, get("borderz", "0").parse()?],
+                get("bordersize", "59999968").parse()?,
+                29_999_984,
+            )?,
             facts: &facts,
             data: &data,
             block_tags: &items.block_tags,
@@ -279,17 +298,27 @@ pub fn main() -> horizon_client::Result<()> {
             surface: get("surface", "0").parse()?,
             seed: get("wseed", "0").parse()?,
             peaceful: get("difficulty", "normal") == "peaceful",
-            dimension: match get("dim", "minecraft:overworld").as_str() {
-                "minecraft:the_nether" => Dimension::Nether,
-                "minecraft:the_end" => Dimension::End,
-                _ => Dimension::Overworld,
-            },
+            dimension: DimensionFacts::of_builtin_level(LevelKey::builtin_or_overworld(&get(
+                "dim",
+                "minecraft:overworld",
+            ))),
             biome: get("biome", "minecraft:plains"),
             slime: get("slime", "0.0").parse()?,
             player,
             unobstructed: !get("unobstructed", "1").eq("0"),
             structure_spawns: StructureSpawns::default(),
         };
+        if c.get("mode") == Some(&"empty_spawn") {
+            let s = kind.species;
+            let empty = spawn_rules::is_valid_empty_spawn(s, &level, x0, y, z0);
+            let state = level.state(x0, y, z0);
+            let signal = data
+                .states
+                .get(state.0 as usize)
+                .is_some_and(|s| s.flags & horizon_client::mobs::data::SIGNAL_SOURCE != 0);
+            let _ = writeln!(out, "{name} empty={empty} signal={signal}");
+            continue;
+        }
         if c.get("mode") == Some(&"obstruction") {
             let s = kind.species;
             let bounds = spawn_aabb(
@@ -307,15 +336,14 @@ pub fn main() -> horizon_client::Result<()> {
         }
         let mut random = LegacyRandom::new(get("seed", "0").parse()?);
         let s = kind.species;
-        let ok = spawn_rules::is_spawn_position_ok(s, &level, x0, y, z0);
+        let ok = spawn_rules::is_spawn_position_ok(c["type"], s, &level, x0, y, z0);
         let rules = spawn_rules::check_spawn_rules(
+            c["type"],
             s,
             &level,
             reason(&get("reason", "natural")),
             &mut random,
-            x0,
-            y,
-            z0,
+            [x0, y, z0],
         );
         let next = random.next_int_bound(1000).unwrap_or(0);
         let _ = writeln!(out, "{name} {ok} {rules} {next}");

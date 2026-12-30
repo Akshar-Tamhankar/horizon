@@ -1,5 +1,5 @@
 //! `horizon-mod-registry`: the submission form's service at
-//! `playhorizon.dev/api/mods/*` (docs/api/mod-index.md). A creator signs in
+//! `playhorizon.dev/api/mods/*` (docs/modding/src/reference/registry-index.md). A creator signs in
 //! with GitHub, sends a file and its page; the service runs the file's own
 //! checks, uploads it to the registry's `staging` release and opens a pull
 //! request with the entry. Reviewers decide; merging publishes. Signed-in
@@ -9,6 +9,7 @@ mod archive;
 pub mod github;
 pub mod page;
 pub mod ratings;
+mod signed_index;
 
 use axum::{
     Json, Router,
@@ -24,7 +25,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use github::GitHub;
 use hmac::{Hmac, Mac};
-use horizon_mods::index::{
+use horizon_platform::mod_package::index::{
     self, Kind,
     registry::{self, Entry, EntryVersion, Sources},
 };
@@ -34,6 +35,7 @@ use serde_json::json;
 use sha2::Sha256;
 use std::{
     collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -73,8 +75,9 @@ pub struct Config {
 
 impl Config {
     /// `REGISTRY_PUBLIC_URL`, `REGISTRY_SESSION_KEY`, `REGISTRY_REPO`,
-    /// `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_BOT_TOKEN`,
-    /// `REGISTRY_UPDATE_KEY` (optional), `REGISTRY_DB` (default
+    /// `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, the bot: `REGISTRY_APP_ID`,
+    /// `REGISTRY_APP_INSTALLATION_ID` and `REGISTRY_APP_KEY_FILE` (the App), else
+    /// `GITHUB_BOT_TOKEN`; `REGISTRY_UPDATE_KEY` (optional), `REGISTRY_DB` (default
     /// `/data/registry.sqlite3`).
     pub fn from_env() -> Result<Config, String> {
         let var = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
@@ -82,20 +85,28 @@ impl Config {
         if key.len() < 32 {
             return Err("REGISTRY_SESSION_KEY needs at least 32 characters".into());
         }
+        let app = github::AppCredentials::from_vars(|name| std::env::var(name).ok())?;
+        let mut github = GitHub::new(
+            github::Endpoints::default(),
+            std::env::var("REGISTRY_REPO").unwrap_or_else(|_| "horizon-rust/horizon-mods".into()),
+            var("GITHUB_CLIENT_ID")?,
+            var("GITHUB_CLIENT_SECRET")?,
+            // The App writes when it is set: the token can stay for switching back.
+            match app {
+                Some(_) => String::new(),
+                None => var("GITHUB_BOT_TOKEN")?,
+            },
+        );
+        if let Some(app) = app {
+            github = github.as_app(app);
+        }
         Ok(Config {
             public_url: var("REGISTRY_PUBLIC_URL")?
                 .trim()
                 .trim_end_matches('/')
                 .to_owned(),
             session_key: key.into_bytes(),
-            github: GitHub::new(
-                github::Endpoints::default(),
-                std::env::var("REGISTRY_REPO")
-                    .unwrap_or_else(|_| "horizon-rust/horizon-mods".into()),
-                var("GITHUB_CLIENT_ID")?,
-                var("GITHUB_CLIENT_SECRET")?,
-                var("GITHUB_BOT_TOKEN")?,
-            ),
+            github,
             update_key: std::env::var("REGISTRY_UPDATE_KEY")
                 .ok()
                 .filter(|k| !k.is_empty())
@@ -109,6 +120,33 @@ impl Config {
     fn callback(&self) -> String {
         format!("{}/api/mods/auth/callback", self.public_url)
     }
+}
+
+/// The address to listen on, from `HOST` and `PORT` as `get` gives them (`main.rs` gives the environment,
+/// the tests a table). Unset or empty, `HOST` is `0.0.0.0` and `PORT` is 8080; a value that does not parse
+/// is an error naming it, not the default kept without a word: `HOST=localhost` would listen on every
+/// interface.
+pub fn listen_address(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    fn var<T: std::str::FromStr>(
+        text: Option<String>,
+        name: &str,
+        expected: &str,
+    ) -> Result<Option<T>, String> {
+        let text = text.unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse()
+            .map(Some)
+            .map_err(|_| format!("{name} is {text:?}: use {expected}"))
+    }
+    let host = var(get("HOST"), "HOST", "an IP address, such as 127.0.0.1")?;
+    let port = var(get("PORT"), "PORT", "a port from 0 to 65535")?;
+    Ok(SocketAddr::new(
+        host.unwrap_or(IpAddr::from([0, 0, 0, 0])),
+        port.unwrap_or(8080),
+    ))
 }
 
 #[derive(Clone)]
@@ -125,6 +163,7 @@ struct Inner {
     ratings: Mutex<Ratings>,
     /// `GET /api/mods/ratings`' body, and when it was made.
     totals: Mutex<Option<(Instant, String)>>,
+    signed_index: signed_index::Cache,
 }
 
 impl App {
@@ -132,28 +171,49 @@ impl App {
     pub fn new(config: Config) -> Result<App, String> {
         let ratings = Ratings::open(&config.database)
             .map_err(|e| format!("{}: {e}", config.database.display()))?;
+        let signed_index = signed_index::Cache::new(&config.database);
         Ok(App(Arc::new(Inner {
             config,
             recent: Mutex::default(),
             rated: Mutex::default(),
             ratings: Mutex::new(ratings),
             totals: Mutex::default(),
+            signed_index,
         })))
     }
 }
 
+/// The service's version and the shader API line it serves: a deployment older than a shader
+/// API bump is visible from here, without a signed-in request (#17395).
+async fn healthz() -> String {
+    format!(
+        "ok {} shader-api {}",
+        env!("CARGO_PKG_VERSION"),
+        index::SHADER_API
+    )
+}
+
 pub fn router(app: App) -> Router {
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/api/mods/auth/login", get(login))
         .route("/api/mods/auth/callback", get(callback))
         .route("/api/mods/auth/logout", post(logout))
         .route("/api/mods/me", get(me))
         .route("/api/mods/ratings", get(totals))
+        .route("/api/mods/index", get(signed_index::serve))
         .route("/api/mods/{id}/rating", get(my_rating).post(rate))
         .route(
             "/api/mods/submit",
             post(submit).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
+        .route(
+            "/api/native-builds",
+            post(retired_native_build).get(retired_native_build),
+        )
+        .route(
+            "/api/mods/native-builds",
+            post(retired_native_build).get(retired_native_build),
         )
         .with_state(app)
 }
@@ -725,11 +785,14 @@ async fn receive(
                 images.add(&part, &name, bytes).map_err(bad)?;
             }
             Some("entry") => {
-                let text = field.text().await.map_err(torn)?;
-                if text.len() > MAX_FORM {
-                    return Err(bad("the page's text is too long"));
+                let mut text = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(torn)? {
+                    if text.len() + chunk.len() > MAX_FORM {
+                        return Err(bad("the page's text is too long"));
+                    }
+                    text.extend_from_slice(&chunk);
                 }
-                form = Some(serde_json::from_str::<Form>(&text).map_err(|e| bad(e.to_string()))?);
+                form = Some(serde_json::from_slice::<Form>(&text).map_err(|e| bad(e.to_string()))?);
             }
             Some("file") => {
                 let path = dir.join("upload");
@@ -863,6 +926,42 @@ pub fn update_trailer(
     )
 }
 
+/// The project's source address: one https:// URL. The review pull request's body shows it as
+/// inline code in a table cell, so nothing in it may close the code, end the cell or start a line.
+fn check_source(source: &str) -> Result<(), String> {
+    const REFUSED: &str = "the source must be one https:// address of the code";
+    if source
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "<>|`".contains(c))
+    {
+        return Err(REFUSED.into());
+    }
+    // Lowercase scheme only, as the index's own https check wants it: `Url::parse` would
+    // accept `HTTPS://` and let the submission fail later instead of here.
+    match url::Url::parse(source) {
+        Ok(url)
+            if source.starts_with("https://")
+                && url.scheme() == "https"
+                && url.host_str().is_some_and(|h| !h.is_empty()) =>
+        {
+            Ok(())
+        }
+        _ => Err(REFUSED.into()),
+    }
+}
+
+/// A form field the review pull request's body shows as inline code in a table cell: one line,
+/// with no backtick to close the code and no `|` to end the cell.
+fn check_shown(field: &str, value: &str) -> Result<(), String> {
+    if value
+        .chars()
+        .any(|c| c.is_control() || c == '`' || c == '|')
+    {
+        return Err(format!("the {field} is one line, without ` or |"));
+    }
+    Ok(())
+}
+
 /// The submission, past its checks: the entry written on a new branch and a
 /// pull request opened. Returns the pull request's address.
 pub fn publish(
@@ -880,9 +979,9 @@ pub fn publish(
         return Err(bad("an id is 1 to 64 of a-z, 0-9 and _"));
     }
     page::check_form(form, &kind).map_err(bad)?;
-    if !form.source.trim().starts_with("https://") {
-        return Err(bad("the source must be an https:// address of the code"));
-    }
+    check_source(form.source.trim()).map_err(bad)?;
+    check_shown("version", form.version.trim()).map_err(bad)?;
+    check_shown("game", form.game.trim()).map_err(bad)?;
     if form.name.trim().is_empty() || form.license.trim().is_empty() {
         return Err(bad("a project needs a name and a licence"));
     }
@@ -905,6 +1004,7 @@ pub fn publish(
     let sha256 = index::sha256_file(file).map_err(bad)?;
     let extension = kind.extension().unwrap_or("zip");
     let version = EntryVersion {
+        native_binaries: Vec::new(),
         version: form.version.trim().to_owned(),
         published: date(now()),
         game: form.game.trim().to_owned(),
@@ -918,8 +1018,6 @@ pub fn publish(
     if is_new {
         page::check_new(form, images).map_err(bad)?;
     }
-    let turns_native =
-        kind == Kind::NativeMod && existing.as_ref().is_some_and(|(e, _)| e.kind == Kind::Mod);
     // An owner update: an owner's new version and nothing else of the entry
     // changes (key and owners included).
     let mut owner_update = false;
@@ -936,6 +1034,10 @@ pub fn publish(
                 authors: form.authors.clone(),
                 owners: vec![login.to_owned()],
                 owner_ids: vec![user_id],
+                // The submission form names no primary project: companion
+                // groups are declared in the entry (= mods/<id>.toml) by
+                // hand, like a key change.
+                companion_of: None,
                 license: form.license.trim().to_owned(),
                 source: form.source.trim().to_owned(),
                 icon: None,
@@ -968,19 +1070,7 @@ pub fn publish(
                     ),
                 ));
             }
-            // A mod may turn native once, never back (`registry::review`,
-            // docs/native-mods.md): its `.hmod` versions stay published.
-            if entry.kind != kind {
-                if (&entry.kind, &kind) != (&Kind::Mod, &Kind::NativeMod) {
-                    return Err(bad(format!(
-                        "{} is a {}, not a {}: a project's kind never changes (only a mod may turn native-mod, once)",
-                        form.id,
-                        entry.kind.name(),
-                        kind.name()
-                    )));
-                }
-                entry.kind = kind.clone();
-            }
+            index::registry::check_kind(&form.id, &entry.kind, &kind).map_err(bad)?;
             if entry.versions.iter().any(|v| v.version == version.version) {
                 return Err(Refusal::new(
                     StatusCode::CONFLICT,
@@ -1009,13 +1099,15 @@ pub fn publish(
             let (mut a, mut b) = (entry.clone(), before);
             a.versions.clear();
             b.versions.clear();
-            // A mod turning native is reviewed by hand, never an owner update.
             // Only an owner known by ID publishes on their own: a login match alone
             // could be someone who claimed the login after a rename.
             owner_update = matched == Ownership::ById
                 && a == b
                 && images.is_empty()
-                && !turns_native
+                && form
+                    .screenshots
+                    .as_ref()
+                    .is_none_or(|screenshots| screenshots == &entry.screenshots)
                 && (entry.key.is_none() || version.signature.is_some())
                 && version
                     .version
@@ -1046,6 +1138,12 @@ pub fn publish(
         },
     )
     .map_err(|errors| bad(errors.join("; ")))?;
+    // A modpack manifest's dependency versions reach the review body too (the `requires`
+    // list below), and only their being non-empty was checked: hold them to the form
+    // fields' rule, before anything is staged or written.
+    for r in &project.versions[0].requires {
+        check_shown("dependency version", &r.version).map_err(bad)?;
+    }
     let text = entry.to_toml().map_err(bad)?;
     gh.stage(&format!("{sha256}.{extension}"), file)
         .map_err(github_down)?;
@@ -1105,18 +1203,19 @@ pub fn publish(
     let v = &project.versions[0];
     let capabilities: Vec<String> = v
         .capabilities
+        .known()
         .iter()
         .map(|c| format!("- may {}", c.describe()))
         .collect();
     let requires: Vec<String> = v
         .requires
         .iter()
-        .map(|r| format!("- needs {} {}", r.id, r.version))
+        .map(|r| format!("- needs {} `{}`", r.id, r.version))
         .collect();
     let body = format!(
-        "<!-- submitted-by: {login} -->\n🤖 Submitted through [{site}]({public}/mods/submit) by @{login}. The form opens the pull request with \
-         the registry's token: neither Ludovic nor a reviewer wrote it.\n\n\
-         | | |\n|---|---|\n| Project | `{id}` ({kind}, {new}) |\n| Version | {version} for {game} |\n| File | `{file}`, {size} bytes, SHA-256 `{sha256}` |\n| Signed | {signed} |\n| Source | {source} |\n\n{lists}\n\n\
+        "<!-- submitted-by: {login} -->\n🤖 Submitted through [{site}]({public}/mods/submit) by @{login}. The form opens the pull request for \
+         them: no maintainer or reviewer wrote it.\n\n\
+         | | |\n|---|---|\n| Project | `{id}` ({kind}, {new}) |\n| Version | `{version}` for `{game}` |\n| File | `{file}`, {size} bytes, SHA-256 `{sha256}` |\n| Signed | {signed} |\n| Source | `{source}` |\n\n{lists}\n\n\
          The checks below run the file's own checks again and, for a mod, a trial run in the sandbox. \
          Reviewers: read the source and the checks' report before you approve.",
         public = config.public_url,
@@ -1126,13 +1225,7 @@ pub fn publish(
             .map_or(config.public_url.as_str(), |(_, host)| host),
         id = form.id,
         kind = kind.name(),
-        new = if is_new {
-            "new"
-        } else if turns_native {
-            "update: turns native, its `.hmod` versions stay published"
-        } else {
-            "update"
-        },
+        new = if is_new { "new" } else { "update" },
         version = v.version,
         game = v.game,
         file = v.file.name,
@@ -1189,9 +1282,65 @@ pub fn publish(
     Ok(url)
 }
 
+/// The registry no longer builds combined native mods. Keep the old API paths explicit for clients.
+async fn retired_native_build() -> Refusal {
+    Refusal::new(
+        StatusCode::GONE,
+        "The registry native build service has been retired. Build native mods locally with the launcher.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `HOST` or `PORT` that is set and does not parse is an error naming it and the value, not the
+    /// default: `HOST=localhost` listened on every interface.
+    #[test]
+    fn a_listen_address_that_does_not_parse_is_refused() {
+        for (name, value) in [
+            ("HOST", "localhost"),
+            ("HOST", "127.0.0.1:8182"),
+            ("HOST", "127.0.0.l"),
+            ("PORT", "http"),
+            ("PORT", "65536"),
+            ("PORT", "-1"),
+        ] {
+            let error = listen_address(|n| (n == name).then(|| value.to_string())).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name} is ")) && error.contains(value),
+                "{error}"
+            );
+        }
+        // Values that parse apply, spaces around them are ignored, and an unset or empty one keeps
+        // its default.
+        let from = |vars: &'static [(&str, &str)]| {
+            listen_address(move |n| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            })
+            .unwrap()
+        };
+        let address = |ip: [u8; 4], port| std::net::SocketAddr::from((ip, port));
+        assert_eq!(from(&[]), address([0, 0, 0, 0], 8080));
+        assert_eq!(
+            from(&[("HOST", "127.0.0.1"), ("PORT", "8182")]),
+            address([127, 0, 0, 1], 8182)
+        );
+        assert_eq!(
+            from(&[("HOST", " 10.0.0.7 "), ("PORT", "")]),
+            address([10, 0, 0, 7], 8080)
+        );
+        assert_eq!(
+            from(&[("HOST", "  "), ("PORT", " 9000 ")]),
+            address([0, 0, 0, 0], 9000)
+        );
+        assert_eq!(
+            from(&[("HOST", "::1")]),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8080))
+        );
+    }
 
     #[test]
     fn dates_and_signatures() {
@@ -1207,6 +1356,31 @@ mod tests {
             signed.split_once('.').unwrap().1
         );
         assert_eq!(unsign(key, &forged), None);
+    }
+
+    #[test]
+    fn a_source_or_field_cannot_break_out_of_the_review_body() {
+        assert_eq!(check_source("https://github.com/someone/mod"), Ok(()));
+        for source in [
+            "https://x/ <!--",
+            "https://x/<!--",
+            "https://x/\n| Signed | yes |",
+            "https://x/`[a](https://evil.invalid)`",
+            "https://x/|forged",
+            "http://example.com/",
+            "HTTPS://example.com/",
+            "javascript:alert(1)",
+            "https://",
+        ] {
+            assert!(check_source(source).is_err(), "{source:?} was taken");
+        }
+        assert_eq!(check_shown("game", "26.3"), Ok(()));
+        for game in ["26.3 <!--\n", "`x`", "26.3 | forged"] {
+            assert!(check_shown("game", game).is_err(), "{game:?} was taken");
+        }
+        // A modpack dependency's version is shown in the same body, under the same rule.
+        assert_eq!(check_shown("dependency version", "1.2.3"), Ok(()));
+        assert!(check_shown("dependency version", "1.2.3\n<!-- hidden").is_err());
     }
 
     #[test]
@@ -1263,7 +1437,7 @@ mod tests {
             Some("https://playhorizon.dev")
         ));
         assert!(from_the_site(
-            "https://playhorizon.dev/hub/",
+            "https://playhorizon.dev/docs/",
             Some("https://PlayHorizon.dev")
         ));
         // The scheme, the host and the port are all the origin's.
@@ -1287,5 +1461,12 @@ mod tests {
             Some("https://playhorizon.dev.evil.test")
         ));
         assert!(!from_the_site("::", Some("null")));
+    }
+
+    #[tokio::test]
+    async fn healthz_names_the_shader_api_this_build_serves() {
+        let body = healthz().await;
+        assert!(body.contains(env!("CARGO_PKG_VERSION")), "{body}");
+        assert!(body.contains(index::SHADER_API), "{body}");
     }
 }

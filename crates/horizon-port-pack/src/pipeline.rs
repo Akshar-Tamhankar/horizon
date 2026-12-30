@@ -1,7 +1,7 @@
 //! The steps on a work folder, as the command line and the launcher run
 //! them. Each one reads what the earlier steps wrote and says what it did
 //! through `log`, one line at a time.
-use crate::{carry, fetch, import, inventory, modrinth, oracle, report};
+use crate::{carry, datapacks, fetch, import, inventory, modrinth, oracle, report};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,10 +21,25 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Strin
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Refuses a mod id of `only` that the inventory doesn't have, so a mistyped one isn't passed over.
+pub fn check_named(records: &[inventory::Record], only: &[String]) -> Result<(), String> {
+    match only
+        .iter()
+        .find(|id| !records.iter().any(|r| r.key == **id))
+    {
+        Some(id) => Err(format!("no mod {id} in the pack's inventory")),
+        None => Ok(()),
+    }
+}
+
 /// Step 1: the pack at `pack` to `<work>/pack.json`.
 pub fn import(source: &Path, work: &Path, log: Log) -> Result<import::Pack, String> {
-    let pack = import::import(source)?;
+    let mut pack = import::import_with_jars(source, Some(work))?;
     fs::create_dir_all(work).map_err(|e| format!("{}: {e}", work.display()))?;
+    if let Err(e) = import::stage_tectonic_config(source, work, &pack) {
+        log(format!("Tectonic config not staged: {e}"));
+        pack.tectonic_config_error = Some(e);
+    }
     // A bad resource-pack entry must not stop the pack's mods from importing.
     match crate::resourcepacks::stage(source, work, &pack).and_then(|r| r.save(work)) {
         Ok(()) => {}
@@ -96,6 +111,12 @@ fn vanilla_blocks(resources: &Path) -> Result<BTreeSet<String>, String> {
     Ok(defaults.keys().cloned().collect())
 }
 
+/// The pack's Minecraft version, empty when it can't be read.
+fn minecraft(work: &Path) -> String {
+    read_json::<import::Pack>(&work.join("pack.json"))
+        .map_or_else(|_| String::new(), |p| p.minecraft)
+}
+
 /// Step 4: the content mods with a jar (or the ones in `only`) carried over
 /// into `<work>/mods/<id>/carry/`. Returns how many were.
 pub fn carry(
@@ -105,6 +126,7 @@ pub fn carry(
     log: Log,
 ) -> Result<usize, String> {
     let records: Vec<inventory::Record> = read_json(&work.join("inventory.json"))?;
+    check_named(&records, only)?;
     let facts_path = work.join("oracle/facts.json");
     let facts = if facts_path.exists() {
         let mut f = oracle::Facts::read(&facts_path)?;
@@ -129,13 +151,16 @@ pub fn carry(
             .ok()
     });
     let allowed = |b: &str| vanilla.as_ref().is_none_or(|v| v.contains(b));
-    let conventions = crate::worldgen::loader_biome_tags(work);
+    let conventions = crate::worldgen::loader_tags(work);
+    let minecraft = minecraft(work);
+    // A data-only jar is a data pack (`datapacks`), never also a content mod.
     let chosen = |r: &inventory::Record| {
-        if only.is_empty() {
-            r.class == "content"
-        } else {
-            only.contains(&r.key)
-        }
+        !datapacks::is_data_mod(r, &minecraft)
+            && if only.is_empty() {
+                r.class == "content"
+            } else {
+                only.contains(&r.key)
+            }
     };
     // The mods ported along (carried now or before), for the conditions of
     // the mods' worldgen modifiers.
@@ -228,7 +253,15 @@ pub fn carry(
                     report.outside.len()
                 ));
             }
-            Err(e) => log(format!("{}: {e}", r.key)),
+            Err(e) => {
+                let carry = work.join("mods").join(&r.key).join("carry");
+                if let Err(cleanup) = fs::remove_dir_all(&carry)
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    log(format!("{}: stale carry cleanup failed: {cleanup}", r.key));
+                }
+                log(format!("{}: {e}", r.key));
+            }
         }
     }
     log(format!(
@@ -245,9 +278,7 @@ pub fn loadable(mods: &[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Vec<St
     let mut on: Vec<(std::path::PathBuf, String, Vec<String>)> = Vec::new();
     let mut off = Vec::new();
     for path in mods {
-        let manifest = fs::read_to_string(path.join(horizon_mods::manifest::MANIFEST))
-            .map_err(|e| e.to_string())
-            .and_then(|t| horizon_mods::Manifest::parse(&t));
+        let manifest = horizon_mod_package::Package::read(path).map(|package| package.manifest);
         let m = match manifest {
             Ok(m) => m,
             Err(e) => {
@@ -260,7 +291,7 @@ pub fn loadable(mods: &[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Vec<St
             .collect();
         let clash = on
             .iter()
-            .find_map(|(_, id, ns)| horizon_mods::content::clash((id, ns), (&m.id, &owned)));
+            .find_map(|(_, id, ns)| horizon_mod_package::content::clash((id, ns), (&m.id, &owned)));
         match clash {
             Some(why) => off.push(format!("{} not loaded: {why}", m.id)),
             None => on.push((path.clone(), m.id, owned)),
@@ -332,25 +363,29 @@ pub fn port(
     work: &Path,
     resources: Option<&Path>,
     from: Option<&Path>,
+    hosts: &[&str],
     log: Log,
 ) -> Result<(fetch::Fetched, Vec<report::Row>), String> {
     let records = match read_json::<Vec<inventory::Record>>(&work.join("inventory.json")) {
         Ok(r) => r,
         Err(_) => inventory(work, false, log)?,
     };
-    crate::resourcepacks::fetch(work, log)?;
-    let fetched = fetch::fetch(work, &records, from, &portable, log)?;
+    crate::resourcepacks::fetch(work, hosts, log)?;
+    let fetched = fetch::fetch(work, &records, from, &portable, hosts, log)?;
     // The jars tell classes and tiers better than metadata alone.
     let records = inventory(work, true, log)?;
+    let minecraft = minecraft(work);
     let only: Vec<String> = records
         .iter()
-        .filter(|r| portable(r) && r.jar.is_some())
+        .filter(|r| portable(r) && r.jar.is_some() && !datapacks::is_data_mod(r, &minecraft))
         .map(|r| r.key.clone())
         .collect();
-    if only.is_empty() {
-        log("no portable mod has its jar: nothing to carry over".into());
-    } else {
+    if !only.is_empty() {
         carry(work, resources, &only, log)?;
+    }
+    let packs = datapacks::install(work, &records, &minecraft, log)?;
+    if only.is_empty() && packs == 0 {
+        log("no portable mod has its jar: nothing to carry over".into());
     }
     Ok((fetched, report(work, log)?))
 }
@@ -358,6 +393,21 @@ pub fn port(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mistyped mod id carried nothing and still passed.
+    #[test]
+    fn a_mod_the_inventory_does_not_have_is_refused() {
+        let work = std::env::temp_dir().join(format!("port-pack-no-mod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("inventory.json"), "[]").unwrap();
+        assert_eq!(
+            carry(&work, None, &["farmersdelihgt".into()], &|_| {}),
+            Err("no mod farmersdelihgt in the pack's inventory".into())
+        );
+        assert_eq!(carry(&work, None, &[], &|_| {}), Ok(0));
+        let _ = fs::remove_dir_all(&work);
+    }
 
     #[test]
     fn prepared_resources_without_items_json_still_carry() {
@@ -425,6 +475,60 @@ mod tests {
         assert_eq!(on, [mods[0].clone(), mods[2].clone()]);
         assert_eq!(off.len(), 1);
         assert!(off[0].starts_with("betterfortresses not loaded"), "{off:?}");
+        // An invalid first package must not claim the shared namespace.
+        let asset = mods[0].join("assets/betterdungeons/model.bin");
+        fs::create_dir_all(asset.parent().unwrap()).unwrap();
+        fs::write(asset, b"\0asm").unwrap();
+        let (on, off) = loadable(&mods);
+        assert_eq!(on, [mods[1].clone(), mods[2].clone()]);
+        assert_eq!(off.len(), 1);
+        assert!(off[0].contains("unsupported executable file"), "{off:?}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_carry_refresh_clears_only_the_stale_generated_carry() {
+        let root = std::env::temp_dir().join(format!(
+            "port-pack-stale-carry-refresh-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let carry_dir = work.join("mods/example/carry");
+        let authored = work.join("mods/example/port/source.rs");
+        fs::create_dir_all(&carry_dir).unwrap();
+        fs::create_dir_all(authored.parent().unwrap()).unwrap();
+        fs::write(carry_dir.join("horizon-mod.toml"), "old carry").unwrap();
+        fs::write(&authored, "authored work").unwrap();
+        let jar = root.join("broken.jar");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&jar, "not a jar").unwrap();
+        write_json(
+            &work.join("inventory.json"),
+            &vec![inventory::Record {
+                key: "example".into(),
+                class: "content".into(),
+                tier: "data".into(),
+                jar: Some(jar),
+                info: Some(crate::jar::JarInfo {
+                    mod_id: "example".into(),
+                    ..crate::jar::JarInfo::default()
+                }),
+                ..inventory::Record::default()
+            }],
+        )
+        .unwrap();
+        write_json(
+            &work.join("pack.json"),
+            &import::Pack {
+                minecraft: "26.4.1".into(),
+                ..import::Pack::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(carry(&work, None, &["example".into()], &|_| {}), Ok(0));
+        assert!(!carry_dir.exists());
+        assert!(authored.is_file());
+        fs::remove_dir_all(root).unwrap();
     }
 }

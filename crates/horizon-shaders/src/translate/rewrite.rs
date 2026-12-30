@@ -12,8 +12,9 @@ use super::scan::{
 };
 use super::{Sampler, split_sampler};
 
-/// `inverse` for each square matrix: the adjugate over the determinant.
-const INVERSE: &str = "mat2 hz_inverse(mat2 m) { return mat2(m[1][1], -m[0][1], -m[1][0], m[0][0]) / determinant(m); }\n\
+/// `inverse` for each square matrix: the adjugate over the determinant. `glsl::own_inverse`
+/// gives it to shaders this translator doesn't write.
+pub(crate) const INVERSE: &str = "mat2 hz_inverse(mat2 m) { return mat2(m[1][1], -m[0][1], -m[1][0], m[0][0]) / determinant(m); }\n\
     mat3 hz_inverse(mat3 m) { vec3 r0 = cross(m[1], m[2]); vec3 r1 = cross(m[2], m[0]); vec3 r2 = cross(m[0], m[1]); \
     return transpose(mat3(r0, r1, r2)) / dot(m[0], r0); }\n\
     mat4 hz_inverse(mat4 m) {\
@@ -52,6 +53,9 @@ impl Stage<'_> {
         }
         if self.tokens.iter().any(|t| DEPTH_NAMES.contains(t)) {
             p.push_str(DEPTH_FILTER);
+        }
+        if self.paged_maps && self.tokens.iter().any(|t| PAGED_NAMES.contains(t)) {
+            p.push_str(PAGED_READ);
         }
         // Helpers for the integer samplers declared, where a texture call could read one.
         if self.tokens.iter().any(|t| integer_call(t).is_some()) {
@@ -165,6 +169,15 @@ impl Stage<'_> {
             let k = DEPTH_NAMES.iter().position(|&n| n == name)?;
             (sampler_ty.get(name) == Some(&"sampler2D") && !params.contains_key(name))
                 .then(|| format!("hz_depth_linear.{}", ['x', 'y', 'z', 'w'][k]))
+        };
+        // `normals` or `specular` as declared, when they are paged maps (`PAGED_READ`).
+        let paged = |j: usize, params: &HashMap<String, String>, hidden: &[(&str, usize, i32)]| {
+            let name = self.tokens[j];
+            self.paged_maps
+                && PAGED_NAMES.contains(&name)
+                && sampler_ty.get(name) == Some(&"sampler2D")
+                && !params.contains_key(name)
+                && !hidden.iter().any(|&(h, from, _)| h == name && j >= from)
         };
         // The pack's functions given one of them as a whole sampler argument, and where: those
         // parameters carry its `hz_depth_linear` component too (`hz_l_`, -1 for other samplers).
@@ -504,6 +517,19 @@ impl Stage<'_> {
                 write!(out, "{t}, hz_s_{t}, {flag}").unwrap();
                 continue;
             }
+            if sampler.is_some()
+                && calls.last().is_some_and(|&(callee, _, arg)| {
+                    arg == 0
+                        && paged_call(callee).is_some()
+                        && (callee != "textureSize2D" || !own_size.contains(&callee))
+                })
+                && prev(i).is_some_and(|j| self.tokens[j] == "(")
+                && next(i).is_some_and(|j| self.tokens[j] == ",")
+                && paged(i, &params, &hidden)
+            {
+                write!(out, "{t}, hz_s_{t}").unwrap();
+                continue;
+            }
             // An integer sampler sampled as a float one is (`integer_call`): our helper takes its
             // texture and sampler.
             if let Some(ty) = sampler
@@ -579,6 +605,16 @@ impl Stage<'_> {
                 && let Some(helper) = depth_call(t, depth_scope.contains(&self.tokens[a]))
                 && next(a).is_some_and(|j| self.tokens[j] == ",")
                 && depth_flag(a, &params, &hidden, &depth_scope).is_some()
+            {
+                out.push_str(helper);
+                continue;
+            }
+            if called
+                && let Some(helper) = paged_call(t)
+                && (t != "textureSize2D" || legacy_size_call)
+                && let Some(a) = next(i).and_then(next)
+                && next(a).is_some_and(|j| self.tokens[j] == ",")
+                && paged(a, &params, &hidden)
             {
                 out.push_str(helper);
                 continue;
@@ -662,8 +698,10 @@ impl Stage<'_> {
                 "gl_FogFragCoord" => Some("hz_FogFragCoord".into()),
                 "gl_Fog" => Some("hz_Fog".into()),
                 // Before the compatibility inputs, of which `gl_Vertex` is a prefix.
-                "gl_VertexID" => Some("gl_VertexIndex".into()),
-                "gl_InstanceID" => Some("gl_InstanceIndex".into()),
+                // GLSL IDs are signed, while naga's index inputs are unsigned. Convert the
+                // builtin itself so arithmetic and overload resolution keep GLSL's type.
+                "gl_VertexID" => Some("int(gl_VertexIndex)".into()),
+                "gl_InstanceID" => Some("int(gl_InstanceIndex)".into()),
                 "gl_VertexIndex" | "gl_InstanceIndex" => None,
                 _ if UNIFORM_STATE.iter().any(|b| t.starts_with(b)) => {
                     Some(format!("hz_{}", &t[3..]))
@@ -1026,6 +1064,58 @@ fn integer_texture(types: &[(&str, usize)]) -> String {
     }
     out
 }
+
+/// The material maps a gbuffers program of the shared atlas reads as paged maps.
+const PAGED_NAMES: [&str; 2] = ["normals", "specular"];
+
+/// The helper standing for a texture call on a paged map (`PAGED_READ`): a plain read, with a
+/// bias, at a level or with gradients.
+fn paged_call(callee: &str) -> Option<&'static str> {
+    match callee {
+        "texture2D" | "texture" | "texture2DLod" | "texture2DLodARB" | "textureLod"
+        | "texture2DGrad" | "texture2DGradARB" | "textureGrad" => Some("hz_pagedTexture"),
+        "texelFetch" | "texelFetch2D" => Some("hz_pagedFetch"),
+        "textureSize" | "textureSize2D" => Some("hz_pagedSize"),
+        _ => None,
+    }
+}
+
+/// A read of a paged map (`horizon-client-render`'s `paged_maps.rs`): texel 0 holds the atlas's
+/// size (16 bits a side), texel 1 the map's value where the atlas has none, then one texel per
+/// 16x16 page of the atlas, row by row: 0 for none, else its page in the pool (24 bits, plus one),
+/// whose pages follow the table's rows (rounded up to a page) in rows of the map's width. The
+/// nearest texel of the point, at the one level the map has: a bias, level or gradients change
+/// nothing. A 1x1 texture (no maps bound) is read as it is.
+const PAGED_READ: &str = "ivec2 hz_pagedSize(texture2D t, sampler s, int level) {\n\
+    \x20   ivec2 backing = textureSize(sampler2D(t, s), 0);\n\
+    \x20   if (backing.x < 16) return backing;\n\
+    \x20   ivec4 h = ivec4(round(texelFetch(sampler2D(t, s), ivec2(0), 0) * 255.0));\n\
+    \x20   return max(ivec2(h.x | h.y << 8, h.z | h.w << 8), ivec2(1));\n\
+}\n\
+vec4 hz_pagedTexel(texture2D t, sampler s, ivec2 p, ivec2 size) {\n\
+    \x20   int w = textureSize(sampler2D(t, s), 0).x;\n\
+    \x20   if (w < 16) return texelFetch(sampler2D(t, s), ivec2(0), 0);\n\
+    \x20   ivec2 texel = clamp(p, ivec2(0), size - 1);\n\
+    \x20   ivec2 pages = (size + 15) >> 4;\n\
+    \x20   int entry = 2 + (texel.y >> 4) * pages.x + (texel.x >> 4);\n\
+    \x20   ivec4 e = ivec4(round(texelFetch(sampler2D(t, s), ivec2(entry % w, entry / w), 0) * 255.0));\n\
+    \x20   int k = e.x | e.y << 8 | e.z << 16;\n\
+    \x20   if (k == 0) return texelFetch(sampler2D(t, s), ivec2(1, 0), 0);\n\
+    \x20   int rows = ((2 + pages.x * pages.y + w - 1) / w + 15) & ~15;\n\
+    \x20   int perRow = w >> 4;\n\
+    \x20   ivec2 at = ivec2((k - 1) % perRow, (k - 1) / perRow) * 16 + ivec2(0, rows) + (texel & 15);\n\
+    \x20   return texelFetch(sampler2D(t, s), at, 0);\n\
+}\n\
+vec4 hz_pagedFetch(texture2D t, sampler s, ivec2 p, int level) {\n\
+    \x20   return hz_pagedTexel(t, s, p, hz_pagedSize(t, s, level));\n\
+}\n\
+vec4 hz_pagedRead(texture2D t, sampler s, vec2 p) {\n\
+    \x20   ivec2 size = hz_pagedSize(t, s, 0);\n\
+    \x20   return hz_pagedTexel(t, s, ivec2(floor(p * vec2(size))), size);\n\
+}\n\
+    vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p) { return hz_pagedRead(t, s, p); }\n\
+    vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p, float b) { return hz_pagedRead(t, s, p); }\n\
+    vec4 hz_pagedTexture(texture2D t, sampler s, vec2 p, vec2 dx, vec2 dy) { return hz_pagedRead(t, s, p); }\n";
 
 /// The depth samplers a plain `sampler2D` can name: `hz_depth_linear`'s x, y, z and w.
 const DEPTH_NAMES: [&str; 4] = ["shadowtex0", "shadowtex1", "shadow", "watershadow"];

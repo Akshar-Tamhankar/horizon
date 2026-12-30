@@ -59,9 +59,10 @@ pub fn main() -> horizon_client::Result<()> {
             .ok_or("usage: block_transform_fixture RESOURCES INPUT OUTPUT")?,
     );
     let input = fs::read_to_string(args.get(2).ok_or("missing INPUT")?)?;
-    let items = Items::catalog(root, &PackOverlay::NONE)?;
+    let defaults = horizon_world::item_defaults::read(root)?;
+    let items = Items::catalog(root, &PackOverlay::NONE, &defaults)?;
     let assets = Assets::load(root)?;
-    let transformers = Transformers::load(root, assets.registry)?;
+    let transformers = Transformers::load(root, &assets.registry)?;
     let mut out = String::new();
     for line in input.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -70,12 +71,12 @@ pub fn main() -> horizon_client::Result<()> {
             above: parse(f[3]),
         };
         if f[0] == "honeycomb" {
-            let waxed = transformers.waxed(assets.registry, &around.clicked);
+            let waxed = transformers.waxed(&assets.registry, &around.clicked);
             out += &format!("{}\n", waxed.map_or("none".to_owned(), |s| describe(&s)));
             continue;
         }
         let id = format!("minecraft:{}", f[0]);
-        match transformers.apply(&items, assets.registry, &id, f[1], &around) {
+        match transformers.apply(&items, &assets.registry, &id, f[1], &around) {
             None => out += "none\n",
             Some((index, t, state)) => {
                 out += &format!(

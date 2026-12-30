@@ -4,21 +4,26 @@ use horizon_core::{
     geometry::{Aabb, Vec3, VoxelShape},
     position::BlockPos,
 };
-use horizon_world::{
-    block_entity_push::BlockPushWorld,
-    block_landing::*,
-    collision::CachedCollisionRegistry,
-    entity_obstruction::EntityIdentity,
-    movement_properties::MovementProperties,
-    nbt::{self, Limits, Tag},
-    registry::{BlockRegistry, BlockStateId},
-};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::{
+        nbt,
+        nbt::{Limits, Tag},
+    },
+    horizon_world::{
+        block_entity_push::BlockPushWorld,
+        block_landing::*,
+        collision::CachedCollisionRegistry,
+        entity_obstruction::EntityIdentity,
+        movement_properties::MovementProperties,
+        registry::{BlockRegistry, BlockStateId},
+    },
 };
 fn number(v: &Value) -> f64 {
     f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
@@ -38,16 +43,16 @@ fn bbox(v: &Value) -> Aabb {
         Vec3::new(number(&v[3]), number(&v[4]), number(&v[5])),
     )
 }
-struct World<'a, 'r> {
+struct World<'a> {
     f: &'a Value,
     out: &'a mut dyn Write,
     calls: i64,
     state: BlockStateId,
     air: BlockStateId,
-    collision: &'a CachedCollisionRegistry<'r>,
+    collision: &'a CachedCollisionRegistry,
     entities: Vec<Aabb>,
 }
-impl World<'_, '_> {
+impl World<'_> {
     fn flag(&self, k: &str) -> bool {
         self.f[k].as_bool().unwrap()
     }
@@ -62,7 +67,7 @@ impl World<'_, '_> {
         }
     }
 }
-impl BlockPushWorld for World<'_, '_> {
+impl BlockPushWorld for World<'_> {
     type Error = io::Error;
     fn collision_shape(&mut self, s: BlockStateId, _: BlockPos) -> io::Result<VoxelShape> {
         Ok(self
@@ -96,7 +101,7 @@ impl BlockPushWorld for World<'_, '_> {
         Ok(())
     }
 }
-impl BlockLandingWorld for World<'_, '_> {
+impl BlockLandingWorld for World<'_> {
     type DamageSource = &'static str;
     type Sound = &'static str;
     fn is_server_level(&self) -> bool {
@@ -249,7 +254,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             "SlimeBlock" => FallDefinition::Slime,
             "PowderSnowBlock" => FallDefinition::PowderSnow,
-            "PointedDripstoneBlock" => FallDefinition::PointedDripstone,
+            "PointedDripstoneBlock" | "IcicleBlock" => FallDefinition::PointedDripstone,
             "FarmlandBlock" => FallDefinition::Farmland {
                 base_block: d["base"].as_str().unwrap().into(),
             },
