@@ -120,6 +120,82 @@
   "game": "26.3"
  },
  {
+  "id": "particlerain",
+  "name": "Particle Rain (unofficial port)",
+  "kind": "mod",
+  "version": "0.1.0",
+  "license": "MIT",
+  "source": "https://github.com/sivorytks/particle-rain-horizon",
+  "file": "particlerain-0.1.0.hmod",
+  "url": "https://github.com/horizon-rust/horizon-mods/releases/download/particlerain-0.1.0/particlerain.hmod",
+  "sha256": "0945b7fe2052524356a34a4599bdbaa696d0958c9c241802a6d1398678708a9c",
+  "game": "26.3"
+ },
+ {
+  "id": "smooth_swapping",
+  "name": "Smooth Swapping",
+  "kind": "mod",
+  "version": "1.0.0",
+  "license": "LGPL-3.0-or-later",
+  "source": "https://github.com/Mafinovich/smooth-swapping-horizon",
+  "file": "smooth_swapping-1.0.0.hmod",
+  "url": "https://github.com/horizon-rust/horizon-mods/releases/download/smooth_swapping-1.0.0/smooth_swapping-1.0.0.hmod",
+  "sha256": "d8ca245a9d4eacd41bd8fd8a359dcd6c4304e33ac94ca7fb8c0e4fd8563cc503",
+  "game": "26.3"
+ },
+ {
+  "id": "vision_sound_volumes",
+  "name": "Vision Sound Volumes",
+  "kind": "mod",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "source": "https://github.com/STL0o0/vision-launcher/tree/mods/mods/vision_sound_volumes",
+  "file": "vision_sound_volumes-0.1.0.hmod",
+  "url": "https://github.com/horizon-rust/horizon-mods/releases/download/vision_sound_volumes-0.1.0/vision_sound_volumes-0.1.0.hmod",
+  "sha256": "5bbe5d96cacfe7b05b30fcd4aba26f5fcaed83cd3b65f39f795924e4eaf1cb26",
+  "game": "26.4.1"
+ },
+ {
+  "id": "vision_overlays",
+  "name": "Vision Overlays",
+  "kind": "mod",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "source": "https://github.com/STL0o0/vision-launcher/tree/mods/mods/vision_overlays",
+  "file": "vision_overlays-0.1.0.hmod",
+  "url": "https://github.com/horizon-rust/horizon-mods/releases/download/vision_overlays-0.1.0/vision_overlays-0.1.0.hmod",
+  "sha256": "3acf67c0477ef4ba3e3b1d099d4fff702ee89d546da31dfffe424784184c2fb5",
+  "game": "26.4.1"
+ },
+ {
+  "id": "boatiview",
+  "name": "Boat Item View",
+  "kind": "mod",
+  "version": "1.0.0",
+  "license": "LGPL-3.0-only",
+  "source": "https://github.com/Xileon-exe/Boat-Item-View_horizon",
+  "file": "boatiview-1.0.0.hmod",
+  "url": "https://github.com/horizon-rust/horizon-mods/releases/download/boatiview-1.0.0/boatiview.hmod",
+  "sha256": "08fd0708d50f656dc418b47caa5251c11a5d18026009243cb3d081515b8a8774",
+  "game": "26.3"
+ },
+ {
+  "id": "shallows_wind",
+  "name": "Shallows + Wind",
+  "kind": "shader",
+  "version": "0.3.52-pa2",
+  "license": "MIT",
+  "source": "https://github.com/HellOwhatAs/Shallows",
+  "file": "shallows_wind-0.3.52-pa2.hshader",
+  "built_by": "build_shader.py",
+  "from_url": "https://github.com/horizon-rust/horizon-mods/releases/download/shallows-0.3.52/Shallows-0.3.52.hshader",
+  "from_sha256": "0806d45611c8583353ef088749f3f72dd0705c2eb6f53818eb821150592a79d0",
+  "sha256": "9911a09b3417612162cdec5915168484594f0d95b20ea7da520222e957e55bc0",
+  "game": "26.3",
+  "default": true,
+  "url": "https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-files/9911a09b3417612162cdec5915168484594f0d95b20ea7da520222e957e55bc0-shallows_wind-0.3.52-pa2.hshader"
+ },
+ {
   "id": "vanilla_horizon",
   "name": "Vanilla Horizon",
   "kind": "shader",
@@ -130,5 +206,20 @@
   "url": "https://github.com/horizon-rust/horizon-mods/releases/download/vanilla_horizon-2.11.1/vanilla_horizon-2.11.1.hshader",
   "sha256": "a502e6cf3584b732f7e49dec74300b5fcbe051596ee604d387abddce85c7b1e3",
   "game": "26.3"
+ },
+ {
+  "id": "fresh-animations",
+  "name": "Fresh Animations by FreshLX",
+  "kind": "resourcepack",
+  "version": "1.11.3",
+  "license": "[FreshLX's terms](https://modrinth.com/resourcepack/fresh-animations): mod packs may include it, nobody else may redistribute it",
+  "source": "https://modrinth.com/resourcepack/fresh-animations",
+  "file": "FreshAnimations.zip",
+  "url": "https://cdn.modrinth.com/data/50dA9Sha/versions/2xpwnIdv/FreshAnimations_v1.11.3_26.1%2B.zip",
+  "sha256": "5bfd33ea9e9bcb919ce5da89929b64556c79a6a57be1a3d4a96072a5e92c8383",
+  "sha1": "739230e694000f0614f65154e71b97a6191437f7",
+  "sha512": "d96aee238767a05f3b8cd1da1f27ecbc5b237bbbcc9b2f136361c6fc7180b48b288fdb06c555db6a43d6a0a848be0592878c1b2dcd63d941b29ca867801ee353",
+  "size": 796102,
+  "game": "26.4.1"
  }
 ]

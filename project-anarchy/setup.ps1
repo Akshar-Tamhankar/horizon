@@ -6,8 +6,8 @@
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-  $packUrl = 'https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.0.0/Project-Anarchy.mrpack'
-  $packSha = '4bccfde2a7c50db2b4021c23634c29c2bf23d42ca9f7c86c56331ee5e793279f'
+  $packUrl = 'https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.1.0/Project-Anarchy.mrpack'
+  $packSha = 'da8561ebb6d87dac4a2ce0815719d188f7a2a8109021ba0bac05bb785676220f'
   $raw = 'https://raw.githubusercontent.com/Akshar-Tamhankar/horizon/main/project-anarchy'
   $launcher = Join-Path $env:LOCALAPPDATA 'Programs\Horizon Launcher\horizon-launcher.exe'
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('anarchy-' + [guid]::NewGuid())

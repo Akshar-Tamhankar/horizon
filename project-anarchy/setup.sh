@@ -5,8 +5,8 @@
 # release's own checksums, and adds the "Project Anarchy" profile. You sign in yourself in the launcher.
 set -euo pipefail
 
-PACK_URL=${ANARCHY_PACK_URL:-https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.0.0/Project-Anarchy.mrpack}
-PACK_SHA=4bccfde2a7c50db2b4021c23634c29c2bf23d42ca9f7c86c56331ee5e793279f
+PACK_URL=${ANARCHY_PACK_URL:-https://github.com/Akshar-Tamhankar/horizon/releases/download/project-anarchy-1.1.0/Project-Anarchy.mrpack}
+PACK_SHA=da8561ebb6d87dac4a2ce0815719d188f7a2a8109021ba0bac05bb785676220f
 RAW=${ANARCHY_RAW_URL:-https://raw.githubusercontent.com/Akshar-Tamhankar/horizon/main/project-anarchy}
 RELEASES='https://api.github.com/repos/horizon-rust/horizon/releases?per_page=100'
 
