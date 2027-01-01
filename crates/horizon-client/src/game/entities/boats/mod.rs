@@ -28,7 +28,8 @@ use horizon_client::entities::body_blocks::BounceRules;
 use horizon_client::entity_rules::EntityRules;
 use horizon_client::{
     blocks::Fluid,
-    collisions::{EntityCollisions, SceneCollisions},
+    collisions::{EntityCollisions, PowderSnowSubject, SceneCollisions},
+    falling_block,
     items::ItemStack,
     mesher::Vertex,
     mobs::{anim::Poses, leash::knot_state},
@@ -56,7 +57,7 @@ fn paddle_push(rotation: MovementTrig, yaw: f32, acceleration: f32) -> (f64, f64
 }
 /// What `PowderSnowBlock.entityInside` passes to `makeStuckInBlock`.
 fn powder_snow_stuck() -> Vec3 {
-    Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
+    falling_block::powder_snow_multiplier()
 }
 /// The inclusive cell ranges touched by `Entity.checkInsideBlocks`.
 fn cell_ranges(bounds: Aabb) -> [std::ops::RangeInclusive<i32>; 3] {
@@ -394,10 +395,15 @@ impl Game<'_> {
         let mut buoyancy = 0.0;
         let inv_friction: f32;
         let obstacles = self.boat_move_obstacles(&b);
+        let subject = PowderSnowSubject::falling(b.fall_distance).with_walkable(
+            &self.loop_context,
+            b.id,
+            horizon_client::motion::powder_snow_walkable,
+        );
         let mut scene = SceneCollisions {
             world: &self.world,
             binding: self.collision,
-            subject: None,
+            subject: Some(subject),
         };
         if had_status
             && b.old_status == Status::InAir
@@ -488,13 +494,14 @@ impl Game<'_> {
         );
         let movement = gate.delta();
         if !gate.skipped()
-            && let Ok(moved) = horizon_client::move_gate::entities_resolve(
+            && let Ok(moved) = horizon_client::move_gate::entities_resolve_with_context(
                 &mut gate,
                 &mut scene,
                 self.client_boat_bounds(&b),
                 movement,
                 0.0,
                 b.on_ground,
+                SceneCollisions::subject_context(Some(subject), b.position.y),
             )
         {
             let from = b.position;
@@ -694,6 +701,12 @@ impl Game<'_> {
                     || driven.contains(&id)
                     || !ticking(p.x.floor() as i32, p.z.floor() as i32)
                 {
+                    if !ticking(p.x.floor() as i32, p.z.floor() as i32)
+                        && self.remote.is_none()
+                        && self.boats[i].previous != p
+                    {
+                        self.boats.update(i, |b| b.previous = p);
+                    }
                     // Its rider's client moves it, but the server still wears
                     // off its damage and then burns it.
                     if ticking(p.x.floor() as i32, p.z.floor() as i32) {
@@ -733,9 +746,11 @@ impl Game<'_> {
                     self.boat_server_passes(id, &driven, &ticking, &round);
                     break 'boat;
                 }
-                // Before the mods hear of the tick: a velocity they set in it counts.
+                // Before the mods hear of the tick: a velocity they set or a
+                // move they make in it counts.
                 self.rest_riding_boat(i);
                 let kind = if round.listening() {
+                    self.boats.update(i, |b| b.previous = b.position);
                     self.boats[i].entity_type()
                 } else {
                     String::new()
@@ -843,7 +858,10 @@ impl Game<'_> {
             self.boat_stuck_in_blocks(&mut b);
             let ticks = self.ticks;
             self.boats.update(i, |boat| {
-                boat.client_moves = None;
+                // Without a new packet the last one's move is over.
+                if boat.client_moves.take().is_none() {
+                    boat.previous = boat.position;
+                }
                 // The guest supplies movement, but this is still the boat's
                 // server tick for `ServerLevel.tickPassenger`.
                 boat.last_tick = Some(ticks);
@@ -1088,20 +1106,43 @@ impl Game<'_> {
     /// snow resets the fall on contact and slows the next move. Water sets
     /// the multiplier for the next fall check without resetting it itself.
     fn boat_block_effects(&self, b: &mut Boat, movement: MovementRecord) {
-        let mut stuck = None;
+        let mut sticky = false;
         let broken = self.fall_break_with(
             movement,
             |at| b.bounds_for(at),
-            |name| match name {
-                "minecraft:powder_snow" => stuck = Some(powder_snow_stuck()),
-                "minecraft:cobweb" => stuck = Some(horizon_client::falling_block::web_multiplier()),
-                _ => {}
-            },
+            |name| sticky |= matches!(name, "minecraft:powder_snow" | "minecraft:cobweb"),
         );
-        if let Some(multiplier) = stuck {
-            b.stuck = multiplier;
+        if sticky {
+            let (mut stuck, mut fall_distance) = (b.stuck, b.fall_distance);
+            falling_block::inside_blocks(
+                |at| b.bounds_for(at),
+                movement.from,
+                movement.to,
+                movement.original,
+                |p, _, start, end| {
+                    let held = match &*self.res.facts().get(self.world.block(p.x, p.y, p.z)).name {
+                        "minecraft:powder_snow" => {
+                            let step = end.subtract(start);
+                            if !falling_block::enters_powder_snow(
+                                p,
+                                fall_distance,
+                                b.bounds_for(start),
+                                step,
+                            ) {
+                                return false;
+                            }
+                            powder_snow_stuck()
+                        }
+                        "minecraft:cobweb" => falling_block::web_multiplier(),
+                        _ => return true,
+                    };
+                    (stuck, fall_distance) = (held, 0.0);
+                    true
+                },
+            );
+            (b.stuck, b.fall_distance) = (stuck, fall_distance);
         }
-        if broken.reset || stuck.is_some() {
+        if broken.reset {
             b.fall_distance = 0.0;
         }
         if broken.water {
