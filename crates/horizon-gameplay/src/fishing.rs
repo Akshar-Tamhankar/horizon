@@ -15,7 +15,7 @@ use crate::tnt::PrimedTnt;
 use horizon_client::advancements::EntityView;
 use horizon_client::blocks::BlockFacts;
 use horizon_client::chunk::Chunk;
-use horizon_client::entities::{ArmorStand, ItemEntity};
+use horizon_client::entities::{ArmorStand, ItemEntity, ItemSplash};
 use horizon_client::items::{ItemStack, Items};
 use horizon_client::lan::entity::States;
 use horizon_client::mobs::{Mob, Who};
@@ -41,7 +41,7 @@ use horizon_world::{
 };
 use std::sync::Arc;
 
-pub use motion::{HookMotion, move_hook};
+pub use motion::{HookMotion, enter_water, move_hook};
 pub use remote::{
     clear_remote_hooks, client_hook_step, fishing_bobbing_reference, fishing_fallback_reference,
     fishing_tick_reference, hook_block_hit, hook_border_stop, lan_hook_states, remote_hook_data,
@@ -140,6 +140,7 @@ pub struct Hook {
     /// `Entity.stuckSpeedMultiplier`.
     pub stuck: Vec3,
     pub fall_distance: f64,
+    pub was_in_water: Option<bool>,
     pub nibble: i32,
     pub time_until_lured: i32,
     pub time_until_hooked: i32,
@@ -384,6 +385,7 @@ impl Hook {
             on_ground: false,
             stuck: Vec3::ZERO,
             fall_distance: 0.0,
+            was_in_water: None,
             nibble: 0,
             time_until_lured: 0,
             time_until_hooked: 0,
@@ -492,6 +494,7 @@ impl Hook {
             on_ground: false,
             stuck: Vec3::ZERO,
             fall_distance: 0.0,
+            was_in_water: None,
             nibble: 0,
             time_until_lured: 0,
             time_until_hooked: 0,
@@ -579,6 +582,7 @@ pub struct NpcHook {
     pub on_ground: bool,
     pub stuck: Vec3,
     pub fall_distance: f64,
+    pub was_in_water: Option<bool>,
     pub random: EntityRandom,
 }
 
@@ -595,6 +599,7 @@ impl NpcHook {
             on_ground: false,
             stuck: Vec3::ZERO,
             fall_distance: 0.0,
+            was_in_water: None,
             random: EntityRandom::own(random_source::entity()),
         }
     }
@@ -640,6 +645,7 @@ pub struct RemoteHook {
     pub on_ground: bool,
     pub stuck: Vec3,
     pub fall_distance: f64,
+    pub was_in_water: Option<bool>,
     pub lerp: HookLerp,
     pub random: EntityRandom,
 }
@@ -684,6 +690,7 @@ pub fn push_remote_hook(
         on_ground: false,
         stuck: Vec3::ZERO,
         fall_distance: 0.0,
+        was_in_water: None,
         lerp: HookLerp::default(),
         random: EntityRandom::own(random_source::entity()),
     });
@@ -869,6 +876,13 @@ pub trait FishingHost {
     fn powder_snow_particle(&mut self, block: BlockPos, position: Vec3, velocity: Vec3);
     /// `Entity.sendBubbleColumnParticles`.
     fn bubble_column_particles(&mut self, top: BlockPos);
+    /// The water a bobber at `position` is in, by the block that `EntityFluidInteraction.getFluidPos`
+    /// gives.
+    fn hook_water(&self, position: Vec3) -> Option<BlockPos>;
+    /// The sound and the particles of `Entity.doWaterSplashEffect`.
+    fn hook_splash(&mut self, splash: ItemSplash);
+    /// The game event of `Entity.doWaterSplashEffect`.
+    fn hook_splash_event(&mut self, owner: Option<Who>, at: [f64; 3]);
     /// `Entity.updateFallDistanceAndCheckFallDamage` for a bobber still in the air.
     fn hook_fall_after_move(&self, fall_distance: f64, movement: MovementRecord) -> f64;
     fn discard_guest_hooks_in_chunks(&mut self, chunks: &[Arc<Chunk>]);
