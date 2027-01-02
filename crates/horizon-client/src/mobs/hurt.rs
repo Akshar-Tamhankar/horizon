@@ -403,6 +403,8 @@ impl Mob {
             // `death_protection` item in either hand instead of dying.
             self.use_death_protection(level, &source);
         }
+        self.slain_by = source.attacker.filter(|_| !self.alive());
+        self.slain_body = None;
         self.remember_accepted_hit(level, &source, success);
         if knock {
             // playHurtSound (Mob: also resets the ambient sound clock) or the
